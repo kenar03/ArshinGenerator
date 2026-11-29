@@ -6,6 +6,8 @@ from errno import ENOSPC
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
+from threading import Event
+from time import perf_counter
 import unittest
 from unittest.mock import patch
 from urllib.error import URLError
@@ -19,13 +21,15 @@ from PySide6.QtWidgets import (
     QTreeWidget,
 )
 
-from arshin_generator.arshin import NS, SCHEMA_HASH, Schema, export, format_packets, open_xml, result_element, signature
+from arshin_generator.arshin import (NS, SCHEMA_HASH, Schema, export, format_packets, open_xml, result_element,
+                                      signature, verify_disk_content)
 from arshin_generator.confirmations import protocol_key
 from arshin_generator.domain import Datum, RegistryEntry
 from arshin_generator.readers import read_protocol
 from arshin_generator.public_registry import REGISTRY_TTL
 from arshin_generator.pdf_export import PdfResult
 from arshin_generator.storage import Storage
+from arshin_generator.source_files import CHANGED, RESTORED, UNAVAILABLE, check_content, observe
 from arshin_generator.registry import EquipmentCandidate, EquipmentLookup, lookup_equipment, lookup_key
 from arshin_generator.ui.common import Form
 from arshin_generator.ui.dialogs import HistoryDialog, XmlDialog
@@ -94,15 +98,20 @@ class InterfaceTests(unittest.TestCase):
         return main
 
     def wait_for_import(self, main):
-        for attribute in ("thread", "lookup_thread"):
-            thread = getattr(main, attribute)
-            if not thread:
-                continue
+        while task := main.thread or main.lookup_thread or main.xml_thread:
             loop = QEventLoop()
-            thread.finished.connect(loop.quit)
+            task.finished.connect(loop.quit)
             QTimer.singleShot(5000, loop.quit)
             loop.exec()
-            self.assertIsNone(getattr(main, attribute))
+            self.assertFalse(task in (main.thread, main.lookup_thread, main.xml_thread))
+
+    def wait_for_scan(self, main):
+        if task := main.scan_thread:
+            loop = QEventLoop()
+            task.finished.connect(loop.quit)
+            QTimer.singleShot(5000, loop.quit)
+            loop.exec()
+            self.assertIsNone(main.scan_thread)
 
     def verify_protocols(self, main):
         main.type_lookups = {"56560-14": TypeLookup(title="Термопреобразователи сопротивления")}
@@ -168,6 +177,7 @@ class InterfaceTests(unittest.TestCase):
             with patch.object(main, "choose_xml_path", return_value=file) as dialog, \
                     patch("arshin_generator.ui.main.message") as prompt:
                 main.export_btn.click()
+                self.wait_for_import(main)
                 self.assertEqual(dialog.call_args.args[0].name, "СИ-Экспорт_П-Т1-з2-1260-26.xml")
                 prompt.assert_not_called()
             self.assertEqual(main.notice.text(), f"XML сохранён: 25 записей\n{file}")
@@ -200,6 +210,7 @@ class InterfaceTests(unittest.TestCase):
             with patch.object(main, "choose_xml_path", return_value=repeated) as dialog, \
                     patch("arshin_generator.ui.main.message") as prompt:
                 main.export_btn.click()
+                self.wait_for_import(main)
                 prompt.assert_not_called()
                 dialog.assert_called_once()
             self.assertEqual(repeated.read_bytes(), file.read_bytes())
@@ -583,6 +594,7 @@ class InterfaceTests(unittest.TestCase):
             model.setData(model.index(0, 0), state.Checked, Qt.ItemDataRole.CheckStateRole)
             with patch.object(main, "choose_xml_path", return_value=path / "all.xml"):
                 main.export_btn.click()
+                self.wait_for_import(main)
             root, issues, _ = open_xml(path / "all.xml", main.schema)
             self.assertFalse(issues)
             self.assertEqual(root.xpath("g:result/g:miInfo/g:singleMI/g:manufactureNum/text()", namespaces={"g": NS}),
@@ -853,7 +865,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertEqual(len(root), 2)
             self.assertFalse(issues)
 
-    def test_reload_reads_all_paths_and_keeps_marks_selection_and_fresh_cache(self):
+    def test_reload_reads_changed_paths_and_keeps_marks_selection_and_fresh_cache(self):
         with TemporaryDirectory() as directory, registry_http() as server:
             path = Path(directory)
             main = self.window(path, online=True, registry_session=RegistrySession(opener=server.opener))
@@ -889,6 +901,271 @@ class InterfaceTests(unittest.TestCase):
             self.assertEqual(files[0].read_bytes(), before)
             self.assertFalse(main.can_export)
             overview.close()
+
+    def test_source_timer_marks_changes_without_reading_workbooks_or_calling_registry(self):
+        with TemporaryDirectory() as directory, registry_http() as server:
+            root = Path(directory)
+            main = self.window(root, online=True, registry_session=RegistrySession(opener=server.opener))
+            files = [fixture(root / f"{i}.xlsx", f"Протокол {i}", f"{i:03d}B6", sticker="").path
+                     for i in range(1, 13)]
+            main.import_paths(files)
+            self.wait_for_import(main)
+            main.show()
+            main.source.selectRow(10)
+            model = main.source_model
+            model.setData(model.index(8, 0), Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole)
+            scrollbar = main.source.verticalScrollBar()
+            scrollbar.setValue(scrollbar.maximum())
+            position = scrollbar.value()
+            original = tuple(main.protocols)
+            count = server.calls.copy()
+            watched = files[10]
+            replacement = fixture(root / "replacement.xlsx", "Исправленный", "090B6", sticker="")
+            replacement.path.replace(watched)
+            with patch("arshin_generator.ui.main.read_protocol", wraps=read_protocol) as reader, \
+                    patch.object(model, "beginResetModel", wraps=model.beginResetModel) as reset:
+                main.source_timer.timeout.emit()
+                self.wait_for_scan(main)
+                reader.assert_not_called()
+                reset.assert_not_called()
+                self.assertEqual(tuple(main.protocols), original)
+                self.assertEqual(main.file_issues, {watched: CHANGED})
+                self.assertEqual(model.marked_paths, {files[8]})
+                self.assertEqual([i.row() for i in main.source.selectionModel().selectedRows()], [10])
+                self.assertEqual(scrollbar.value(), position)
+                self.assertEqual(server.calls, count)
+                self.assertFalse(main.export_btn.isEnabled())
+                self.assertTrue(main.pdf.action.isEnabled())
+                self.assertIn("Готово 11", main.summary.text())
+                preview = ProtocolDialog(main, main.protocols[10])
+                texts = "\n".join(label.text() for label in preview.scroll.widget().findChildren(QLabel))
+                self.assertIn("данные предыдущего чтения", texts)
+                self.assertIn("Исходный файл Excel изменён", texts)
+                preview.close()
+                main.recheck_btn.click()
+                self.wait_for_import(main)
+                reader.assert_called_once_with(watched)
+                self.assertFalse(main.file_issues)
+                self.assertIs(main.protocols[9], original[9])
+                self.assertEqual(main.protocols[10].number, "Исправленный")
+                self.assertTrue(main.can_export)
+                self.assertEqual(server.calls, count)
+
+            saved = watched.with_name("moved.xlsx")
+            watched.rename(saved)
+            main.source_timer.timeout.emit()
+            self.wait_for_scan(main)
+            self.assertEqual(main.file_issues[watched], UNAVAILABLE)
+            self.assertEqual(len(main.protocols), 12)
+            saved.rename(watched)
+            main.source_timer.timeout.emit()
+            self.wait_for_scan(main)
+            self.assertEqual(main.file_issues[watched], RESTORED)
+            self.assertFalse(main.can_export)
+            main.reload_protocols()
+            self.wait_for_import(main)
+            self.assertTrue(main.can_export)
+            model.setData(model.index(8, 0), Qt.CheckState.Unchecked, Qt.ItemDataRole.CheckStateRole)
+            model.setData(model.index(10, 0), Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole)
+            main.remove_protocols()
+            with patch("arshin_generator.ui.main.observe", wraps=observe) as metadata:
+                main.source_timer.timeout.emit()
+                self.wait_for_scan(main)
+            self.assertEqual(metadata.call_count, 11)
+            self.assertNotIn(watched, [call.args[0] for call in metadata.call_args_list])
+
+    def test_slow_metadata_check_does_not_block_event_loop_and_is_released_on_close(self):
+        entered, release = Event(), Event()
+
+        def inaccessible(_):
+            entered.set()
+            release.wait(3)
+            return None
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            main = self.window(root)
+            main.protocols = [fixture(root / "one.xlsx", "Протокол", "001B6", sticker="")]
+            self.verify_protocols(main)
+            main.show()
+            event_loop_alive = []
+            with patch("arshin_generator.ui.main.observe", side_effect=inaccessible):
+                main.source_timer.timeout.emit()
+                self.assertTrue(entered.wait(2))
+                QTimer.singleShot(0, lambda: event_loop_alive.append(True))
+                QTest.qWait(20)
+                self.assertTrue(event_loop_alive)
+                main.close()
+                self.assertFalse(main.source_timer.isActive())
+                self.assertTrue(main.closing_after_scan)
+                release.set()
+                self.wait_for_scan(main)
+            self.assertFalse(main.isVisible())
+
+    def test_selective_and_full_reload_excel_read_counts(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            main = self.window(root)
+            protocols = [fixture(root / f"{i}.xlsx", f"Протокол {i}", f"{i:03d}B6", sticker="")
+                         for i in range(1, 101)]
+            measurements = []
+            for total, changed in ((10, 0), (10, 1), (50, 1), (50, 5), (100, 10), (100, None)):
+                with self.subTest(total=total, changed=changed):
+                    main.protocols = protocols[:total]
+                    main.recheck()
+                    for protocol in main.protocols[:changed or 0]:
+                        metadata = protocol.path.stat()
+                        os.utime(protocol.path, ns=(metadata.st_atime_ns, metadata.st_mtime_ns + 1_000_000_000))
+                    started = perf_counter()
+                    with patch("arshin_generator.ui.main.read_protocol", wraps=read_protocol) as reader:
+                        if changed is None:
+                            main.recheck_btn.menu().actions()[1].trigger()
+                        else:
+                            main.recheck_btn.click()
+                        self.wait_for_import(main)
+                    measurements.append((total, changed, reader.call_count, round(perf_counter() - started, 3)))
+                    self.assertEqual(reader.call_count, total if changed is None else changed)
+                    protocols[:total] = main.protocols
+            started = perf_counter()
+            check_content(protocols)
+            print(f"Excel reload (loaded, changed, reads, seconds): {measurements}; "
+                  f"one SHA-256 pass for 100 books: {perf_counter() - started:.3f} s")
+
+    def test_failed_read_is_retried_and_duplicate_stickers_are_revalidated_across_models(self):
+        with TemporaryDirectory() as directory, registry_http() as server:
+            root = Path(directory)
+            main = self.window(root, online=True, registry_session=RegistrySession(opener=server.opener))
+            files = [fixture(root / f"{i}.xlsx", f"Протокол {i}", f"{i:03d}B6", sticker="AB").path
+                     for i in (1, 2)]
+            broken = root / "broken.xlsx"
+            broken.write_bytes(b"not an Excel book")
+            main.import_paths([*files, broken])
+            self.wait_for_import(main)
+            first = main.protocols[0]
+            self.assertTrue(main.protocols[-1].error)
+            self.assertTrue(all("Один номер наклейки" in " ".join(r.data_issues) for r in main.results))
+            count = server.calls.copy()
+            fixture(files[1], "Протокол 2", "002B6", sticker="CD")
+            with patch("arshin_generator.ui.main.read_protocol", wraps=read_protocol) as reader:
+                main.reload_protocols()
+                self.wait_for_import(main)
+            self.assertEqual([call.args[0] for call in reader.call_args_list], [files[1], broken])
+            self.assertIs(main.protocols[0], first)
+            self.assertFalse(any("Один номер наклейки" in " ".join(r.data_issues) for r in main.results))
+            self.assertEqual(server.calls, count)
+
+    def test_recheck_reuses_fresh_cache_for_all_files_and_queries_changed_or_expired_keys(self):
+        with TemporaryDirectory() as directory, registry_http() as server:
+            root = Path(directory)
+            ticks = [0]
+            session = RegistrySession(clock=lambda: ticks[0], opener=server.opener)
+            main = self.window(root, online=True, registry_session=session)
+            files = [fixture(root / f"{i}.xlsx", f"Протокол {i}", f"{i:03d}B6", sticker="").path
+                     for i in (1, 2)]
+            main.import_paths(files)
+            self.wait_for_import(main)
+            self.assertTrue(main.can_export)
+            count = server.calls.copy()
+            with patch("arshin_generator.ui.main.read_protocol", wraps=read_protocol) as reader:
+                main.recheck_btn.menu().actions()[1].trigger()
+                self.wait_for_import(main)
+                self.assertEqual([call.args[0] for call in reader.call_args_list], files)
+                self.assertEqual(server.calls, count)
+
+                reader.reset_mock()
+                fixture(files[0], "Протокол 1", "001B6", sticker="", equipment_serial="002")
+                main.recheck_btn.click()
+                self.wait_for_import(main)
+                reader.assert_called_once_with(files[0])
+                [new_request] = (server.calls - count).elements()
+                self.assertIn("mi_number=002", new_request)
+
+                reader.reset_mock()
+                count = server.calls.copy()
+                ticks[0] += REGISTRY_TTL
+                main.recheck_btn.click()
+                self.wait_for_import(main)
+                reader.assert_not_called()
+                self.assertEqual(sum((server.calls - count).values()), 4)
+                self.assertTrue(main.can_export)
+
+    def test_xml_rejects_source_changes_before_export_during_dialog_and_during_packet_preparation(self):
+        for phase in ("before", "unavailable", "dialog", "prepare", "published"):
+            with self.subTest(phase=phase), TemporaryDirectory() as directory:
+                root = Path(directory)
+                main = self.window(root)
+                protocol = fixture(root / "original.xlsx", "Исходный", "001B6", sticker="")
+                main.protocols = [protocol]
+                self.verify_protocols(main)
+                output = root / "output.xml"
+                previous = b"previous XML"
+                output.write_bytes(previous)
+                edited = False
+
+                def change():
+                    nonlocal edited
+                    edited = True
+                    with protocol.path.open("ab") as file:
+                        file.write(b"edited")
+
+                def choose(_):
+                    if phase == "dialog":
+                        change()
+                    return output
+
+                def prepare(results, schema):
+                    packets = format_packets(results, schema)
+                    if phase == "prepare":
+                        change()
+                    return packets
+
+                def verify(payload, items, schema):
+                    verify_disk_content(payload, items, schema)
+                    if phase == "published" and output.read_bytes() != previous and not edited:
+                        change()
+
+                if phase == "before":
+                    change()
+                elif phase == "unavailable":
+                    protocol.path.unlink()
+                with patch.object(main, "choose_xml_path", side_effect=choose) as chooser, \
+                        patch("arshin_generator.ui.main.format_packets", side_effect=prepare), \
+                        patch("arshin_generator.arshin.verify_disk_content", side_effect=verify):
+                    main.export_btn.click()
+                    self.wait_for_import(main)
+                self.assertEqual(chooser.call_count, 0 if phase in {"before", "unavailable"} else 1)
+                self.assertFalse(main.can_export)
+                self.assertEqual(main.file_issues, {protocol.path: UNAVAILABLE if phase == "unavailable" else CHANGED})
+                self.assertIn("Нажмите «Перепроверить»", main.notice.text())
+                self.assertEqual(output.read_bytes(), previous)
+                self.assertFalse(main.storage.history())
+                self.assertFalse(list(root.glob(".arshin-*")))
+
+    def test_xlsx_changed_while_refreshing_registry_cancels_xml(self):
+        with TemporaryDirectory() as directory, registry_http() as server:
+            root = Path(directory)
+            ticks = [0]
+            session = RegistrySession(clock=lambda: ticks[0], opener=server.opener)
+            main = self.window(root, online=True, registry_session=session)
+            protocol = fixture(root / "original.xlsx", "Исходный", "001B6", sticker="")
+            main.import_paths([protocol.path])
+            self.wait_for_import(main)
+            self.assertTrue(main.can_export)
+            ticks[0] += REGISTRY_TTL
+
+            def change_and_respond(*args, **kwargs):
+                if "/vri?" in args[0].full_url:
+                    with protocol.path.open("ab") as stream:
+                        stream.write(b"edited during registry check")
+                return server.opener(*args, **kwargs)
+
+            with patch.object(session, "opener", side_effect=change_and_respond), \
+                    patch.object(main, "choose_xml_path") as chooser:
+                main.export_btn.click()
+                self.wait_for_import(main)
+                chooser.assert_not_called()
+            self.assertEqual(main.file_issues, {protocol.path: CHANGED})
+            self.assertFalse(main.can_export or main.storage.history())
 
     def test_year_editor_saves_batch_and_individual_years_then_exports_after_reload(self):
         with TemporaryDirectory() as directory, registry_http() as server:
@@ -928,6 +1205,7 @@ class InterfaceTests(unittest.TestCase):
             out = path / "years.xml"
             with patch.object(main, "choose_xml_path", return_value=out):
                 main.export_btn.click()
+                self.wait_for_import(main)
             root, issues, _ = open_xml(out, main.schema)
             self.assertFalse(issues)
             self.assertEqual([node.text for node in root.findall(f".//{{{NS}}}manufactureYear")], ["2024", "2025"])
@@ -1058,12 +1336,18 @@ class InterfaceTests(unittest.TestCase):
             self.assertEqual(dialog.equipment_models["mis"].rows[0][1][-1], "Проверка отложена")
             dialog.close()
 
-            fixture(files[-1], "Протокол 8", "008B6", sticker="", equipment_serial="008")
             server.failure = 0
             initial = server.calls.copy()
+            with patch("arshin_generator.ui.main.read_protocol", wraps=read_protocol) as reader:
+                main.recheck_btn.click()
+                self.wait_for_import(main)
+                reader.assert_not_called()
+            self.assertFalse(session.pause_reason)
+            self.assertFalse(main.can_export)  # The local owner error still blocks the whole export.
+            self.assertEqual(sum((server.calls - initial).values()), 7)
+            fixture(files[-1], "Протокол 8", "008B6", sticker="", equipment_serial="008")
             main.recheck_btn.click()
             self.wait_for_import(main)
-            self.assertFalse(session.pause_reason)
             self.assertTrue(main.can_export)
             self.assertEqual(sum((server.calls - initial).values()), 7)
             persisted = [tuple(row) for row in storage.registry_cache(0, session.wall_clock())]
@@ -1196,6 +1480,7 @@ class InterfaceTests(unittest.TestCase):
                     patch.object(main, "choose_xml_path") as dialog, \
                     patch.object(QFileDialog, "getExistingDirectory", return_value=str(path)) as chooser:
                 main.export_xml()
+                self.wait_for_import(main)
                 dialog.assert_not_called()
                 chooser.assert_called_once()
             [entry] = main.storage.history()
@@ -1424,7 +1709,9 @@ class InterfaceTests(unittest.TestCase):
                     patch.object(QFileDialog, "getExistingDirectory") as folder_dialog, \
                     patch("arshin_generator.ui.main.message") as prompt:
                 main.export_btn.click()
+                self.wait_for_import(main)
                 main.export_btn.click()
+                self.wait_for_import(main)
                 single_dialog.assert_not_called()
                 folder_dialog.assert_not_called()
                 prompt.assert_not_called()
@@ -1451,15 +1738,16 @@ class InterfaceTests(unittest.TestCase):
             old_part.write_bytes(b"existing series")
             limit = max(len(format_packets([r], main.schema)[0][0]) for r in main.results)
 
-            def collide(packets, schema, paths, storage, confirmer):
+            def collide(packets, schema, paths, storage, confirmer, **options):
                 if paths[0].name == f"{stem}_2_001.xml":
                     paths[1].write_bytes(b"created meanwhile")
-                return export(packets, schema, paths, storage, confirmer)
+                return export(packets, schema, paths, storage, confirmer, **options)
 
             with patch("arshin_generator.ui.main.format_packets", side_effect=lambda r, s: format_packets(r, s, limit)), \
                     patch("arshin_generator.ui.main.export", side_effect=collide) as write, \
                     patch.object(QFileDialog, "getExistingDirectory") as dialog:
                 main.export_btn.click()
+                self.wait_for_import(main)
                 self.assertEqual(write.call_count, 2)
                 dialog.assert_not_called()
             self.assertEqual(old_part.read_bytes(), b"existing series")
@@ -1491,23 +1779,25 @@ class InterfaceTests(unittest.TestCase):
                 main.storage.save_xml_output(True, str(unavailable))
                 main.storage.set_setting("output_folder", str(path))
 
-                def write(packets, schema, paths, storage, confirmer):
+                def write(packets, schema, paths, storage, confirmer, **options):
                     if paths[0].parent == unavailable:
                         if failure == "no_space":
                             raise OSError(ENOSPC, "Недостаточно места")
                         raise PermissionError("Папка недоступна на запись")
-                    return export(packets, schema, paths, storage, confirmer)
+                    return export(packets, schema, paths, storage, confirmer, **options)
 
                 with patch("arshin_generator.ui.main.export", side_effect=write), \
                         patch("arshin_generator.ui.main.message", return_value=False) as prompt, \
                         patch.object(QFileDialog, "getExistingDirectory", return_value=str(temporary)) as chooser:
                     main.export_btn.click()
+                    self.wait_for_import(main)
                     prompt.assert_called_once()
                     chooser.assert_not_called()
                     self.assertFalse(main.storage.history())
                     self.assertEqual(list(temporary.iterdir()), [])
                     prompt.return_value = True
                     main.export_btn.click()
+                    self.wait_for_import(main)
                     chooser.assert_called_once()
                 [entry] = main.storage.history()
                 self.assertEqual(entry["directory"], str(temporary))

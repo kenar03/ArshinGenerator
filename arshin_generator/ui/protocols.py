@@ -14,6 +14,7 @@ from ..arshin import result_values
 from ..confirmations import YEAR_SCOPE, individual_key, manufacture_year, protocol_key
 from ..domain import READY, RECHECK, UNVERIFIED
 from ..registry import CATEGORIES, iso_date
+from ..source_files import SOURCE_MESSAGES
 from .common import apply_dialog_icon, button, display, fit_window, label, message, table
 from .dialogs import TAGS, field_text
 
@@ -189,7 +190,11 @@ class ProtocolDialog(QDialog):
                 heading += f" · {protocol.reader_name}"
             box.addWidget(section_label(heading))
             state = self.window.state(protocol, self.records)
-            if self.window.busy:
+            if file_issue := self.window.file_issues.get(protocol.path):
+                box.addWidget(label(SOURCE_MESSAGES[file_issue]))
+                if not protocol.error:
+                    box.addWidget(label("Ниже показаны данные предыдущего чтения файла."))
+            elif self.window.busy:
                 box.addWidget(label("Проверяем сведения…"))
             elif state == READY:
                 box.addWidget(label("Готов к выгрузке"))
@@ -334,7 +339,7 @@ class ProtocolDialog(QDialog):
                           (TAGS["additional_info"], values.get("additional_info"))))
 
     def show_year_editor(self, box, protocol, target, draft):
-        if not self.records or not protocol.number or not all(
+        if protocol.path in self.window.file_issues or not self.records or not protocol.number or not all(
             protocol.fields.get(key) and protocol.fields[key].value for key in ("verification_date", "type_number")
         ):
             return

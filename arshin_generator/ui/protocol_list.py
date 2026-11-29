@@ -15,9 +15,17 @@ class ProtocolTableModel(TableModel):
         self.marked_paths = set()
 
     def update(self, rows):
+        paths = [protocol.path for protocol, _ in rows]
+        if paths == [protocol.path for protocol, _ in self.rows]:
+            changed = [index for index, ((_, old), (_, new)) in enumerate(zip(self.rows, rows)) if old != new]
+            self.rows = rows
+            for index in changed:
+                self.dataChanged.emit(self.index(index, 0), self.index(index, len(self.headers) - 1))
+            return False
         self.marked_paths.intersection_update(protocol.path for protocol, _ in rows)
         super().update(rows)
         self.marks_changed.emit()
+        return True
 
     def data(self, index, role):
         if index.isValid() and role == Qt.ItemDataRole.TextAlignmentRole:

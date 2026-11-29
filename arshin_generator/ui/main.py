@@ -19,43 +19,83 @@ from ..arshin import automatic_paths, export, format_packets, split_paths
 from ..domain import CHECKING, CORRECTION, READY, RECHECK, UNVERIFIED
 from ..readers import EXTENSIONS, read_protocol
 from ..registry import has_registry_identity, lookup_key, resolve_many
+from ..source_files import (CHANGED, SOURCE_MESSAGES, StaleSources, absolute_path, check_content, check_stamps,
+                            observe, paths_to_reload, source_issue)
 from ..validation import assess_registry, check, empty_protocol_issues, registry_inputs
 from ..verification import RegistrySession
 from .common import apply_dialog_icon, button, fit_window, label, message, selected, table
+from .file_tasks import FileTask
 from .protocol_list import ProtocolCheckDelegate, ProtocolHeader, ProtocolTableModel
 from .protocols import ProtocolDialog
 from .pdf import PdfControls
 from .workflow import laboratory_settings
 
+SOURCE_POLL_MS = 2000
+
+
+class RegistryExpired(Exception):
+    pass
+
 
 class ImportThread(QThread):
     imported = Signal(object)
 
-    def __init__(self, paths, storage, parent, *, reload=False):
+    def __init__(self, paths, storage, parent, *, reload=None):
         super().__init__(parent)
         self.paths = paths
         self.storage = storage
         self.audit_failed = False
+        self.folder_failed = False
+        self.no_files = False
         self.reload = reload
+        self.reread = 0
+        self.read_protocols = []
 
     def run(self):
-        protocols = []
-        for path in self.paths:
+        protocols = self.read_protocols
+        paths = self.paths
+        if self.reload:
+            existing, issues, full = self.reload
+            paths = paths_to_reload(existing, issues, full=full)
+            self.reread = len(paths)
+            logging.info("Перепроверка Excel (%s): перечитываем=%d, неизменённых=%d",
+                         "полная" if full else "выборочная", self.reread, len(existing) - self.reread)
+        else:
+            paths = self.input_files()
+            if not paths:
+                self.no_files = True
+                return
+        for path in paths:
             protocol = read_protocol(path)
-            if self.reload:
-                protocol.path = path
             protocols.append(protocol)
             logging.info("%s Excel [%s]: формат=%s, приборы=%d, средства=%d, результат=%s",
                          "Повторное чтение" if self.reload else "Импорт", protocol.digest[:12] or "без снимка",
                          protocol.reader or "не определён", len(protocol.instruments), len(protocol.equipment),
                          protocol.error or "прочитан сохранённый файл")
         try:
-            self.storage.record_imports(protocols)
+            if not self.reload:
+                self.storage.set_setting("input_folder", str(paths[0].parent))
+            if protocols:
+                self.storage.record_imports(protocols)
         except (sqlite3.Error, ValueError):
             self.audit_failed = True
             logging.exception("Ошибка записи истории импорта")
             return
         self.imported.emit(protocols)
+
+    def input_files(self):
+        files = []
+        for path in self.paths:
+            try:
+                if path.is_dir():
+                    files.extend(sorted(p for p in path.iterdir() if p.is_file() and not p.name.startswith("~$")
+                                        and p.suffix.lower() in EXTENSIONS | {".xls", ".xlsb"}))
+                elif not path.name.startswith("~$"):
+                    files.append(path)
+            except OSError:
+                self.folder_failed = True
+                logging.exception("Не удалось обработать выбранный путь Excel: %s", path)
+        return list(dict.fromkeys(absolute_path(path) for path in files))
 
 
 class RegistryCheckThread(QThread):
@@ -105,15 +145,24 @@ class MainWindow(QMainWindow):
         self.results = []
         self.thread = None
         self.lookup_thread = None
+        self.scan_thread = None
+        self.xml_thread = None
+        self.xml_callback = None
+        self.exporting = False
+        self.closing_after_scan = False
+        self.file_issues = {}
         self.after_registry_check = None
         self.registry_report = None
-        self.reload_notice_pending = False
+        self.reload_notice_pending = None
         self.lookups = {}
         self.type_lookups = {}
         self.expiry_timer = QTimer(self)
         self.expiry_timer.setSingleShot(True)
         self.expiry_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.expiry_timer.timeout.connect(self.recheck)
+        self.source_timer = QTimer(self)
+        self.source_timer.setInterval(SOURCE_POLL_MS)
+        self.source_timer.timeout.connect(self.scan_sources)
         self.setWindowTitle(APP_NAME)
         self.setMinimumSize(680, 440)
         fit_window(self, 900, 600)
@@ -143,7 +192,14 @@ class MainWindow(QMainWindow):
         self.file_actions.addWidget(self.add_btn)
         self.remove_btn = button("Удалить выбранные", self.remove_protocols)
         self.file_actions.addWidget(self.remove_btn)
-        self.recheck_btn = button("Перепроверить", self.reload_protocols)
+        self.recheck_btn = QToolButton()
+        self.recheck_btn.setText("Перепроверить")
+        self.recheck_btn.clicked.connect(lambda: self.reload_protocols())
+        self.recheck_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        reload_menu = QMenu(self.recheck_btn)
+        reload_menu.addAction("Перепроверить изменённые", lambda: self.reload_protocols())
+        reload_menu.addAction("Перепроверить все протоколы", lambda: self.reload_protocols(full=True))
+        self.recheck_btn.setMenu(reload_menu)
         self.file_actions.addWidget(self.recheck_btn)
         self.file_actions.addStretch()
         self.preview_btn = button("Просмотреть", self.show_results)
@@ -190,7 +246,7 @@ class MainWindow(QMainWindow):
 
     @property
     def busy(self):
-        return self.thread is not None or self.lookup_thread is not None
+        return self.thread is not None or self.lookup_thread is not None or self.exporting
 
     def set_notice(self, text):
         self.notice.setText(text)
@@ -215,7 +271,14 @@ class MainWindow(QMainWindow):
                 self.after_registry_check = None
                 self.lookup_thread.requestInterruption()
             event.ignore()
+        elif self.scan_thread is not None:
+            self.source_timer.stop()
+            self.closing_after_scan = True
+            self.scan_thread.requestInterruption()
+            event.ignore()
         else:
+            self.source_timer.stop()
+            self.expiry_timer.stop()
             super().closeEvent(event)
 
     def dragEnterEvent(self, event):
@@ -247,30 +310,15 @@ class MainWindow(QMainWindow):
         return Path(folder) if folder else None
 
     def import_paths(self, paths):
-        if self.busy:
-            return
-        files = []
-        for path in paths:
-            if path.is_dir():
-                try:
-                    files.extend(sorted(p for p in path.iterdir() if p.is_file() and not p.name.startswith("~$")
-                                        and p.suffix.lower() in EXTENSIONS | {".xls", ".xlsb"}))
-                except OSError:
-                    message(self, "Выбор папки", "Не удалось открыть выбранную папку.", error=True)
-            elif not path.name.startswith("~$"):
-                files.append(path)
-        if not files:
-            self.set_notice("В выбранной папке нет книг Excel.")
-            return
-        self.storage.set_setting("input_folder", str(files[0].parent))
-        self.start_import(list(dict.fromkeys(path.resolve() for path in files)))
+        if paths and not self.busy:
+            self.start_import(tuple(paths))
 
-    def reload_protocols(self):
+    def reload_protocols(self, *, full=False):
         if self.protocols and not self.busy:
-            self.start_import([p.path for p in self.protocols], reload=True)
+            self.start_import((), reload=(tuple(self.protocols), self.file_issues.copy(), full))
 
-    def start_import(self, paths, *, reload=False):
-        self.set_notice("Перечитываем сохранённые книги Excel…" if reload else "Читаем протоколы…")
+    def start_import(self, paths, *, reload=None):
+        self.set_notice("Проверяем сохранённые книги Excel…" if reload else "Читаем протоколы…")
         self.thread = ImportThread(paths, self.storage, self, reload=reload)
         self.thread.imported.connect(self.append_protocols)
         self.thread.finished.connect(self.import_finished)
@@ -279,7 +327,10 @@ class MainWindow(QMainWindow):
 
     def append_protocols(self, incoming):
         if self.thread.reload:
-            self.protocols = incoming
+            replacements = {p.path: p for p in incoming}
+            self.protocols = [replacements.get(p.path, p) for p in self.protocols]
+            for protocol in incoming:
+                self.update_source_after_read(protocol)
             return
         paths = {protocol.path: index for index, protocol in enumerate(self.protocols)}
         digests = {protocol.digest: index for index, protocol in enumerate(self.protocols) if protocol.digest}
@@ -296,18 +347,86 @@ class MainWindow(QMainWindow):
                 self.protocols[index] = protocol
             if protocol.digest:
                 digests[protocol.digest] = index
+            self.update_source_after_read(protocol)
+
+    def update_source_after_read(self, protocol):
+        if protocol.source_problem:
+            self.file_issues[protocol.path] = protocol.source_problem
+        else:
+            self.file_issues.pop(protocol.path, None)
 
     def import_finished(self):
-        audit_failed = self.thread.audit_failed
-        reload = self.thread.reload
+        task = self.thread
+        audit_failed = task.audit_failed
+        folder_failed = task.folder_failed
+        reload = self.thread.reload is not None
+        reread = self.thread.reread
         self.thread.deleteLater()
         self.thread = None
-        if audit_failed:
+        if task.no_files:
             self.recheck()
+            self.set_notice("В выбранной папке нет книг Excel.")
+        elif audit_failed:
+            self.recheck()
+            prior = {p.path: p for p in self.protocols}
+            self.mark_sources({p.path: p.source_problem or CHANGED for p in task.read_protocols
+                               if (old := prior.get(p.path)) and
+                               (p.source_stamp != old.source_stamp or p.digest != old.digest or p.source_problem)})
             self.set_notice("Не удалось записать историю импорта. Проверьте доступ к папке данных.")
         else:
-            self.reload_notice_pending = reload
+            self.reload_notice_pending = reread if reload else None
             self.start_registry_checks(retry_failed=reload)
+        if folder_failed:
+            message(self, "Выбор папки", "Не удалось открыть выбранную папку.", error=True)
+
+    def scan_sources(self):
+        if self.scan_thread is not None or self.thread is not None or self.exporting or not self.protocols:
+            return
+        protocols = tuple(self.protocols)
+
+        def scan(stopped):
+            observations = []
+            for protocol in protocols:
+                if stopped():
+                    break
+                observations.append((protocol, observe(protocol.path)))
+            return observations
+
+        self.scan_thread = FileTask(scan, self)
+        self.scan_thread.finished.connect(self.sources_scanned)
+        self.scan_thread.start()
+
+    def sources_scanned(self):
+        task, self.scan_thread = self.scan_thread, None
+        task.deleteLater()
+        if self.closing_after_scan:
+            self.closing_after_scan = False
+            self.close()
+            return
+        if task.error:
+            logging.error("Не удалось проверить состояние файлов Excel", exc_info=task.error)
+            return
+        if self.thread is not None:
+            return
+        current = {p.path: p for p in self.protocols}
+        issues = {}
+        for protocol, stamp in task.value:
+            if current.get(protocol.path) is protocol:
+                issue = source_issue(protocol.source_stamp, stamp, self.file_issues.get(protocol.path))
+                if issue:
+                    issues[protocol.path] = issue
+        self.mark_sources(issues)
+
+    def mark_sources(self, issues):
+        changed = False
+        for path, issue in issues.items():
+            if self.file_issues.get(path) != issue:
+                self.file_issues[path] = issue
+                logging.info("%s [%s]", SOURCE_MESSAGES[issue], path)
+                changed = True
+        if changed:
+            self.render(clear_notice=False)
+            self.checked.emit()
 
     def check_inputs(self):
         self.entries = self.storage.entries()
@@ -413,15 +532,18 @@ class MainWindow(QMainWindow):
             self.continue_export(after_check)
 
     def finish_reload(self):
-        if self.reload_notice_pending:
-            self.reload_notice_pending = False
-            self.set_notice("Прочитаны последние сохранённые версии Excel. Несохранённые изменения не учтены.")
+        if self.reload_notice_pending is not None:
+            reread, self.reload_notice_pending = self.reload_notice_pending, None
+            self.set_notice(f"Перечитано протоколов: {reread} · Без повторного чтения: {len(self.protocols) - reread}. "
+                            "Несохранённые изменения не учтены.")
             logging.info("Повторная проверка: протоколов=%d, приборов=%d, ошибок чтения=%d, готовых протоколов=%d",
                          len(self.protocols), len(self.results), sum(bool(p.error) for p in self.protocols),
-                         sum(self.complete(p, self.group[id(p)]) for p in self.protocols))
+                         sum(self.protocol_ready(p) for p in self.protocols))
 
     def continue_export(self, save):
-        if self.can_export:
+        if self.file_issues:
+            self.reject_stale_export(self.file_issues.copy())
+        elif self.can_export:
             save()
         elif self.can_refresh_for_export():
             self.set_notice("Не удалось завершить проверку ФИФ ОЕИ. Проверьте подключение и повторите формирование XML.")
@@ -441,31 +563,40 @@ class MainWindow(QMainWindow):
             self.registry_assessments[key] = assessment
             self.group[key] = assessment.apply(self.local_group[key])
         self.results = [record for protocol in self.protocols for record in self.group[id(protocol)]]
+        if self.protocols and not self.source_timer.isActive():
+            self.source_timer.start()
+        elif not self.protocols:
+            self.source_timer.stop()
         self.render()
         self.schedule_expiry()
         self.checked.emit()
 
     @property
     def can_export(self):
-        return not self.busy and bool(self.protocols) and all(
-            self.complete(protocol, self.group[id(protocol)]) for protocol in self.protocols
-        )
+        return not self.busy and bool(self.protocols) and all(self.protocol_ready(p) for p in self.protocols)
+
+    def protocol_ready(self, protocol):
+        return (protocol.source_stamp is not None and protocol.path not in self.file_issues
+                and self.complete(protocol, self.group[id(protocol)]))
 
     def can_refresh_for_export(self):
         return (
             self.online and not self.busy and bool(self.protocols)
+            and not self.file_issues
             and all(self.complete(p, self.local_group[id(p)]) for p in self.protocols)
             and not any(assessment.issues for assessment in self.registry_assessments.values())
             and any(self.registry.pending(self.requests, self.type_numbers, (self.requests, self.type_numbers)))
         )
 
     def state(self, protocol, records):
-        if self.busy:
+        if protocol.path in self.file_issues:
+            return RECHECK
+        if self.thread is not None or self.lookup_thread is not None:
             return CHECKING
         assessment = self.registry_assessments[id(protocol)]
         if not self.complete(protocol, self.local_group[id(protocol)]) or assessment.issues:
             return CORRECTION
-        if self.complete(protocol, records):
+        if self.protocol_ready(protocol):
             return READY
         return UNVERIFIED if assessment.retryable else RECHECK
 
@@ -482,24 +613,31 @@ class MainWindow(QMainWindow):
         if not removed:
             return
         self.protocols = [p for p in self.protocols if p.path not in removed]
+        for path in removed:
+            self.file_issues.pop(path, None)
         self.recheck()
 
-    def render(self):
+    def render(self, *, clear_notice=True):
         chosen = selected(self.source)
+        scroll = self.source.verticalScrollBar()
+        position = scroll.value()
         rows = []
         for protocol in self.protocols:
             records = self.group[id(protocol)]
             rows.append((protocol, ("", protocol.number or protocol.path.name, protocol.reader_name,
                                     protocol.declared or len(records),
                                     self.state(protocol, records))))
-        self.source_model.update(rows)
-        if chosen:
+        reset = self.source_model.update(rows)
+        if reset and chosen:
             for row, (protocol, _) in enumerate(rows):
                 if protocol.path == chosen.path:
                     self.source.selectRow(row)
                     break
+        if reset:
+            scroll.setValue(position)
+        self.update_marks()
         ready = sum(len(self.group[id(protocol)]) for protocol in self.protocols
-                    if self.complete(protocol, self.group[id(protocol)]))
+                    if self.protocol_ready(protocol))
         total = sum(len(protocol.instruments) for protocol in self.protocols)
         self.summary.setText(f"Протоколов {len(rows)}  ·  Приборов {total}  ·  Готово {ready}")
         self.empty.setVisible(not rows)
@@ -512,9 +650,10 @@ class MainWindow(QMainWindow):
         self.export_btn.setEnabled(self.can_export or refreshable)
         self.export_btn.setToolTip(
             "Перед сохранением программа проверит сведения в ФИФ ОЕИ." if refreshable else
+            "Обновите исходные протоколы кнопкой «Перепроверить»." if self.file_issues else
             "" if self.can_export else "Для выгрузки должны быть готовы все протоколы."
         )
-        if not self.busy:
+        if clear_notice and not self.busy:
             self.set_notice("")
 
     def open_row(self, index):
@@ -572,11 +711,38 @@ class MainWindow(QMainWindow):
             self.start_registry_checks(retry=(self.requests, self.type_numbers), after_check=self.save_xml)
 
     def save_xml(self, destination=None, *, alternate_folder=None, refresh_after_dialog=True):
+        if not self.can_export:
+            return
+        protocols = tuple(self.protocols)
+        results = tuple(self.results)
+        self.exporting = True
         self.expiry_timer.stop()
-        try:
-            self.write_xml(destination, alternate_folder=alternate_folder, refresh_after_dialog=refresh_after_dialog)
-        finally:
-            self.schedule_expiry()
+        self.render()
+        self.set_notice("Проверяем исходные файлы Excel и готовим XML…")
+
+        def prepare(_):
+            check_content(protocols)
+            return format_packets(results, self.schema)
+
+        def prepared(packets, error):
+            if error is not None or self.file_issues:
+                self.finish_xml(error or StaleSources(self.file_issues.copy()))
+                return
+            self.select_xml_output(protocols, packets, destination, alternate_folder, refresh_after_dialog)
+
+        self.start_xml_task(prepare, prepared)
+
+    def start_xml_task(self, operation, completed):
+        task = self.xml_thread = FileTask(operation, self)
+        self.xml_callback = completed
+        task.finished.connect(self.xml_task_finished)
+        task.start()
+
+    def xml_task_finished(self):
+        task, self.xml_thread = self.xml_thread, None
+        completed, self.xml_callback = self.xml_callback, None
+        task.deleteLater()
+        completed(task.value, task.error)
 
     def xml_stem(self):
         name = self.protocols[0].number if len(self.protocols) == 1 else ""
@@ -601,71 +767,110 @@ class MainWindow(QMainWindow):
             self.set_notice("Срок проверки сведений ФИФ ОЕИ истёк. Нажмите «Сформировать XML» ещё раз.")
         return True
 
-    def write_in_folder(self, packets, stem, folder, *, alternate_folder, refresh_after_dialog):
-        if not folder.is_absolute():
-            raise OSError("Не указана папка автоматического сохранения.")
-        for attempt in range(3):
-            paths = automatic_paths(folder, stem, len(packets))
-            if self.defer_stale_export(
-                lambda: self.save_xml(alternate_folder=alternate_folder, refresh_after_dialog=False),
-                refresh_after_dialog,
-            ):
-                return None
-            try:
-                return export(packets, self.schema, paths, self.storage, f"Сеанс Windows: {getuser()}")
-            except FileExistsError:
-                if attempt == 2:
-                    raise
-
-    def save_automatically(self, packets, stem, configured_folder, alternate_folder, refresh_after_dialog):
-        folder = alternate_folder if alternate_folder is not None else Path(configured_folder)
+    def select_xml_output(self, protocols, packets, destination, alternate_folder, refresh_after_dialog):
+        stem = self.xml_stem()
         try:
-            return self.write_in_folder(packets, stem, folder, alternate_folder=alternate_folder,
-                                        refresh_after_dialog=refresh_after_dialog)
-        except OSError:
-            if alternate_folder is not None:
-                raise
-            logging.warning("Не удалось сохранить XML в настроенную папку", exc_info=True)
-        if message(self, "Сохранение XML",
-                   f"Не удалось сохранить XML в настроенную папку. Проверьте доступ и свободное место.\n"
-                   f"{configured_folder}\n\nВыбрать другую папку для этой выгрузки?",
-                   ask=True, confirm_text="Выбрать папку…"):
-            chosen = QFileDialog.getExistingDirectory(self, "Папка для этой выгрузки", str(self.output_folder()))
-            if chosen:
-                folder = Path(chosen)
-                return self.write_in_folder(packets, stem, folder, alternate_folder=folder,
-                                            refresh_after_dialog=refresh_after_dialog)
-        self.set_notice("XML не сохранён.")
-        return None
-
-    def write_xml(self, destination, *, alternate_folder, refresh_after_dialog):
-        try:
-            packets = format_packets(self.results, self.schema)
-            stem = self.xml_stem()
             automatic, configured_folder = self.storage.xml_output()
-            if automatic:
-                files = self.save_automatically(packets, stem, configured_folder, alternate_folder, refresh_after_dialog)
-            else:
-                if destination is None or len(destination[0]) != len(packets):
-                    destination = self.choose_destination(stem, len(packets))
-                if destination is None or self.defer_stale_export(
-                    lambda: self.save_xml(destination, refresh_after_dialog=False), refresh_after_dialog
-                ):
-                    return
-                paths, overwrite = destination
-                files = export(packets, self.schema, paths, self.storage, f"Сеанс Windows: {getuser()}",
-                               overwrite=overwrite)
-        except ValueError as exc:
-            logging.exception("Ошибка проверки формата XML")
-            message(self, "Проверка формата XML", str(exc), error=True)
+            if not automatic and (destination is None or len(destination[0]) != len(packets)):
+                destination = self.choose_destination(stem, len(packets))
+        except (OSError, sqlite3.Error) as exc:
+            self.finish_xml(exc)
             return
-        except (OSError, sqlite3.Error):
-            logging.exception("Ошибка формирования XML")
+        if not automatic and destination is None:
+            self.finish_xml()
+            return
+        if self.file_issues:
+            self.finish_xml(StaleSources(self.file_issues.copy()))
+            return
+
+        def commit(folder=None):
+            def resume():
+                self.save_xml(destination, alternate_folder=folder, refresh_after_dialog=False)
+
+            if self.online and any(self.registry.pending(self.requests, self.type_numbers)):
+                self.finish_xml()
+                self.defer_stale_export(resume, refresh_after_dialog)
+                return
+
+            def check_registry():
+                if self.online and any(self.registry.pending(self.requests, self.type_numbers)):
+                    raise RegistryExpired()
+
+            def write(_):
+                verified = {}
+
+                def freshness_check():
+                    if self.file_issues:
+                        raise StaleSources(self.file_issues.copy())
+                    check_registry()
+
+                def before_publish():
+                    freshness_check()
+                    verified.update(check_content(protocols))
+                    freshness_check()
+
+                def before_audit():
+                    check_stamps(verified)
+                    freshness_check()
+
+                target = (folder if folder is not None else Path(configured_folder)) if automatic else None
+                if automatic and not target.is_absolute():
+                    raise OSError("Не указана папка автоматического сохранения.")
+                for attempt in range(3 if automatic else 1):
+                    paths, overwrite = (automatic_paths(target, stem, len(packets)), None) if automatic else destination
+                    try:
+                        return export(packets, self.schema, paths, self.storage, f"Сеанс Windows: {getuser()}",
+                                      overwrite=overwrite, before_publish=before_publish, before_audit=before_audit)
+                    except FileExistsError:
+                        if not automatic or attempt == 2:
+                            raise
+
+            def completed(files, error):
+                if isinstance(error, RegistryExpired):
+                    self.finish_xml()
+                    self.defer_stale_export(resume, refresh_after_dialog)
+                elif isinstance(error, OSError) and automatic and folder is None:
+                    logging.warning("Не удалось сохранить XML в настроенную папку", exc_info=error)
+                    if message(self, "Сохранение XML",
+                               f"Не удалось сохранить XML в настроенную папку. Проверьте доступ и свободное место.\n"
+                               f"{configured_folder}\n\nВыбрать другую папку для этой выгрузки?",
+                               ask=True, confirm_text="Выбрать папку…"):
+                        chosen = QFileDialog.getExistingDirectory(self, "Папка для этой выгрузки", str(self.output_folder()))
+                        if chosen:
+                            commit(Path(chosen))
+                            return
+                    self.finish_xml()
+                    self.set_notice("XML не сохранён.")
+                else:
+                    self.finish_xml(error, files, manual=not automatic)
+
+            self.set_notice("Проверяем актуальность исходных файлов и сохраняем XML…")
+            self.start_xml_task(write, completed)
+
+        commit(alternate_folder)
+
+    def finish_xml(self, error=None, files=None, *, manual=False):
+        self.exporting = False
+        self.render()
+        self.schedule_expiry()
+        if isinstance(error, StaleSources):
+            self.reject_stale_export(error.issues)
+        elif isinstance(error, ValueError):
+            logging.error("Ошибка проверки формата XML", exc_info=error)
+            message(self, "Проверка формата XML", str(error), error=True)
+        elif error is not None:
+            logging.error("Ошибка формирования XML", exc_info=error)
             message(self, "Сохранение XML", "Не удалось сохранить XML. Проверьте права доступа и свободное место.", error=True)
-            return
-        if not files:
-            return
-        if not automatic:
+        elif files:
+            self.report_saved_xml(files, manual)
+
+    def reject_stale_export(self, issues):
+        self.mark_sources(issues)
+        logging.info("Формирование XML остановлено: изменились или недоступны исходные файлы (%d)", len(issues))
+        self.set_notice("XML не сформирован. Исходные файлы изменились или недоступны. Нажмите «Перепроверить».")
+
+    def report_saved_xml(self, files, manual):
+        if manual:
             try:
                 self.storage.set_setting("output_folder", str(files[0].parent))
             except sqlite3.Error:

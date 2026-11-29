@@ -3,6 +3,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeAlias
 
+from .source_files import FileStamp
+
 Scalar: TypeAlias = str | int | bool | None
 
 
@@ -89,6 +91,8 @@ class Protocol:
     notices: list[str] = field(default_factory=list)
     reader_name: str = ""
     modification_issue: str = ""
+    source_stamp: FileStamp | None = None
+    source_problem: str | None = None
 
 
 @dataclass(frozen=True)
