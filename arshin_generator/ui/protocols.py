@@ -14,9 +14,10 @@ from ..arshin import result_values
 from ..confirmations import YEAR_SCOPE, individual_key, manufacture_year, protocol_key
 from ..domain import READY, RECHECK, UNVERIFIED
 from ..registry import CATEGORIES, iso_date
-from ..source_files import SOURCE_MESSAGES
+from ..source_files import SOURCE_MESSAGES, observe, source_issue
 from .common import apply_dialog_icon, button, display, fit_window, label, message, table
 from .dialogs import TAGS, field_text
+from .file_tasks import FileTask
 
 SERIES_NUMBER = re.compile(r"([0-9]+)([A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9]*)?")
 SERIAL_PREVIEW_COUNT = 3
@@ -117,6 +118,8 @@ class ProtocolDialog(QDialog):
         super().__init__(window)
         apply_dialog_icon(self)
         self.window = window
+        self.workspace = window.workspace
+        self.open_task = None
         self.setWindowTitle("Сведения о поверке")
         self.setMinimumWidth(min(510, self.screen().availableGeometry().width() - 24))
         fit_window(self, 835, 600)
@@ -127,12 +130,12 @@ class ProtocolDialog(QDialog):
         layout.setContentsMargins(18, 12, 18, 12)
         self.selector = QComboBox()
         self.selector.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        for item in window.protocols:
+        for item in self.workspace.protocols:
             self.selector.addItem(item.number or item.path.name, item.path)
         if protocol is not None:
-            self.selector.setCurrentIndex(next(i for i, item in enumerate(window.protocols) if item is protocol))
+            self.selector.setCurrentIndex(next(i for i, item in enumerate(self.workspace.protocols) if item is protocol))
         layout.addWidget(self.selector)
-        self.selector.setVisible(len(window.protocols) > 1)
+        self.selector.setVisible(len(self.workspace.protocols) > 1)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -149,23 +152,45 @@ class ProtocolDialog(QDialog):
         self.refresh()
 
     def open_excel(self):
-        if self.protocol is None:
+        if self.protocol is None or self.window.busy:
             return
-        path = self.protocol.path
-        try:
-            with path.open("rb"):
-                pass
-        except OSError:
-            pass
-        else:
-            if QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+        protocol = self.protocol
+        self.open_task = self.window.source_open_task = FileTask(lambda _: (protocol, observe(protocol.path)), self)
+        self.open_excel_btn.setEnabled(False)
+        self.window.render(clear_notice=False)
+        self.open_task.finished.connect(self.excel_source_checked)
+        self.open_task.start()
+
+    def excel_source_checked(self):
+        task, self.open_task = self.open_task, None
+        self.window.source_open_task = None
+        task.deleteLater()
+        self.window.render(clear_notice=False)
+        self.window.schedule_expiry()
+        self.open_excel_btn.setEnabled(self.protocol is not None)
+        if task.value is not None:
+            protocol, stamp = task.value
+            path = protocol.path
+            if issue := source_issue(protocol.source_stamp, stamp, self.workspace.file_issues.get(path)):
+                self.window.mark_sources({path: issue}, workspace=self.workspace)
+            if stamp is not None and QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
                 return
         message(self, "Исходный протокол", "Не удалось открыть исходный протокол. Проверьте, существует ли файл.",
                 error=True)
 
+    def done(self, result):
+        if self.open_task is None:
+            super().done(result)
+
+    def closeEvent(self, event):
+        if self.open_task is None:
+            super().closeEvent(event)
+        else:
+            event.ignore()
+
     def refresh(self):
         path = self.selector.currentData()
-        protocol = next((p for p in self.window.protocols if p.path == path), None)
+        protocol = next((p for p in self.workspace.protocols if p.path == path), None)
         same = self.protocol is protocol
         same_path = protocol is not None and self.protocol is not None and self.protocol.path == protocol.path
         expanded = same_path and self.serial_toggle is not None and self.serial_toggle.isChecked()
@@ -173,10 +198,10 @@ class ProtocolDialog(QDialog):
         draft = self.year_input.text() if same and self.year_input and self.year_input.isModified() else None
         scroll_position = self.scroll.verticalScrollBar().value() if same_path else 0
         self.protocol = protocol
-        self.open_excel_btn.setEnabled(protocol is not None)
+        self.open_excel_btn.setEnabled(protocol is not None and self.open_task is None)
         self.serial_toggle = None
         self.year_selector = self.year_input = None
-        self.records = self.window.group.get(id(protocol), [])
+        self.records = self.workspace.group.get(id(protocol), [])
         self.equipment_models = {}
         self.instrument_model = None
         page = QWidget()
@@ -189,12 +214,14 @@ class ProtocolDialog(QDialog):
             if protocol.reader_name:
                 heading += f" · {protocol.reader_name}"
             box.addWidget(section_label(heading))
-            state = self.window.state(protocol, self.records)
-            if file_issue := self.window.file_issues.get(protocol.path):
+            state = self.window.state(protocol, workspace=self.workspace)
+            if file_issue := self.workspace.file_issues.get(protocol.path):
                 box.addWidget(label(SOURCE_MESSAGES[file_issue]))
                 if not protocol.error:
                     box.addWidget(label("Ниже показаны данные предыдущего чтения файла."))
-            elif self.window.busy:
+            elif protocol.restore_pending:
+                box.addWidget(label("Показаны предварительные сведения из сохранённой сессии."))
+            elif self.window.workspace is self.workspace and self.window.busy:
                 box.addWidget(label("Проверяем сведения…"))
             elif state == READY:
                 box.addWidget(label("Готов к выгрузке"))
@@ -203,7 +230,7 @@ class ProtocolDialog(QDialog):
                 box.addWidget(label("Проверьте связь с ФИФ ОЕИ и нажмите «Перепроверить»." if state == UNVERIFIED
                                     else "Сведения ФИФ ОЕИ будут проверены перед выгрузкой."))
             self.show_issues(box, protocol)
-            if not protocol.error:
+            if not protocol.error and not protocol.restore_pending:
                 values = [result_values(record) for record in self.records]
                 self.show_instruments(box, protocol, values, expanded, target, draft)
                 if values:
@@ -225,7 +252,7 @@ class ProtocolDialog(QDialog):
         number = first.get("mitypeNumber")
         if not values and "type_number" in protocol.fields:
             number = protocol.fields["type_number"].value
-        if number and (official := self.window.type_lookups.get(number)) and official.title:
+        if number and (official := self.workspace.type_lookups.get(number)) and official.title:
             number = f"{number} · {official.title}"
         show_fields(box, ((TAGS["mitypeNumber"], number), (TAGS["modification"], first.get("modification"))))
 
@@ -294,7 +321,7 @@ class ProtocolDialog(QDialog):
     def show_equipment(self, box, protocol):
         if not protocol.equipment:
             return
-        assessment = self.window.registry_assessments[id(protocol)]
+        assessment = self.workspace.registry_assessments[id(protocol)]
         resolutions = assessment.resolutions
         checked = sum(bool(resolutions.get(item)) for item in protocol.equipment)
         box.addWidget(section_label(f"Средства поверки: проверено {checked} из {len(protocol.equipment)}"))
@@ -339,7 +366,7 @@ class ProtocolDialog(QDialog):
                           (TAGS["additional_info"], values.get("additional_info"))))
 
     def show_year_editor(self, box, protocol, target, draft):
-        if protocol.path in self.window.file_issues or not self.records or not protocol.number or not all(
+        if protocol.path in self.workspace.file_issues or not self.records or not protocol.number or not all(
             protocol.fields.get(key) and protocol.fields[key].value for key in ("verification_date", "type_number")
         ):
             return
@@ -388,7 +415,11 @@ class ProtocolDialog(QDialog):
                 year_source.setText("Не удалось сохранить год. Проверьте доступ к папке данных.")
                 return
             self.year_input.setModified(False)
-            self.window.recheck()
+            if self.window.workspace is self.workspace:
+                self.window.recheck()
+            else:
+                self.window.refresh_workspace(self.workspace)
+                self.refresh()
 
         self.year_selector.currentIndexChanged.connect(show_value)
         year_save.clicked.connect(save_value)
@@ -426,12 +457,12 @@ class ProtocolDialog(QDialog):
                 hints.append(f"{prefix} {location.rstrip('.')}.")
             issues[" ".join((f"{title.rstrip('.')}{detail}.", *hints))] = None
         if not self.records:
-            issues.update(dict.fromkeys(self.window.source_issues.get(id(protocol), ())))
+            issues.update(dict.fromkeys(self.workspace.source_issues.get(id(protocol), ())))
         box.addWidget(section_label("Проверка протокола Excel"))
         box.addWidget(label("\n".join(f"• {issue}" for issue in issues) or "Ошибок в протоколе Excel не обнаружено."))
         if protocol.notices:
             box.addWidget(label("\n".join(dict.fromkeys(protocol.notices))))
-        assessment = self.window.registry_assessments[id(protocol)]
+        assessment = self.workspace.registry_assessments[id(protocol)]
         registry = (*assessment.issues, *assessment.notices)
         box.addWidget(section_label("Проверка ФИФ ОЕИ"))
         box.addWidget(label("\n".join(f"• {issue}" for issue in registry) or "Сведения ФИФ ОЕИ подтверждены."))

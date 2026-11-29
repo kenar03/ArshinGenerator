@@ -29,7 +29,7 @@ from arshin_generator.readers import read_protocol
 from arshin_generator.public_registry import REGISTRY_TTL
 from arshin_generator.pdf_export import PdfResult
 from arshin_generator.storage import Storage
-from arshin_generator.source_files import CHANGED, RESTORED, UNAVAILABLE, check_content, observe
+from arshin_generator.source_files import CHANGED, UNAVAILABLE, check_content
 from arshin_generator.registry import EquipmentCandidate, EquipmentLookup, lookup_equipment, lookup_key
 from arshin_generator.ui.common import Form
 from arshin_generator.ui.dialogs import HistoryDialog, XmlDialog
@@ -94,28 +94,28 @@ class InterfaceTests(unittest.TestCase):
 
     def window(self, folder, *, online=False, registry_session=None):
         main = MainWindow(Storage(folder / "ui.sqlite3"), Schema(), online=online, registry_session=registry_session)
-        self.addCleanup(main.close)
+
+        def close():
+            if folder.is_dir():
+                main.close()
+            else:
+                main.expiry_timer.stop()
+                main.hide()
+
+        self.addCleanup(close)
         return main
 
     def wait_for_import(self, main):
-        while task := main.thread or main.lookup_thread or main.xml_thread:
+        while task := main.thread or main.lookup_thread or main.xml_thread or main.source_open_task:
             loop = QEventLoop()
             task.finished.connect(loop.quit)
             QTimer.singleShot(5000, loop.quit)
             loop.exec()
-            self.assertFalse(task in (main.thread, main.lookup_thread, main.xml_thread))
-
-    def wait_for_scan(self, main):
-        if task := main.scan_thread:
-            loop = QEventLoop()
-            task.finished.connect(loop.quit)
-            QTimer.singleShot(5000, loop.quit)
-            loop.exec()
-            self.assertIsNone(main.scan_thread)
+            self.assertFalse(task in (main.thread, main.lookup_thread, main.xml_thread, main.source_open_task))
 
     def verify_protocols(self, main):
-        main.type_lookups = {"56560-14": TypeLookup(title="Термопреобразователи сопротивления")}
-        main.lookups = {
+        main.workspace.type_lookups = {"56560-14": TypeLookup(title="Термопреобразователи сопротивления")}
+        main.workspace.lookups = {
             lookup_key(item, p.fields["verification_date"].value): EquipmentLookup("found", "", (
                 EquipmentCandidate(RegistryEntry(
                     item.description, item.source_id, item.serial, item.name, item.category, item.registration,
@@ -232,8 +232,10 @@ class InterfaceTests(unittest.TestCase):
                     patch.object(main, "recheck") as recheck, \
                     patch.object(main, "start_registry_checks") as check:
                 dialog.open_excel_btn.click()
+                self.wait_for_import(main)
                 dialog.selector.setCurrentIndex(1)
                 dialog.open_excel_btn.click()
+                self.wait_for_import(main)
                 self.assertEqual([Path(call.args[0].toLocalFile()) for call in launch.call_args_list],
                                  [first.path, second.path])
                 error.assert_not_called()
@@ -253,12 +255,14 @@ class InterfaceTests(unittest.TestCase):
             with patch("arshin_generator.ui.protocols.QDesktopServices.openUrl", return_value=False) as launch, \
                     patch("arshin_generator.ui.protocols.message") as error:
                 dialog.open_excel_btn.click()
+                self.wait_for_import(main)
                 launch.assert_called_once()
                 error.assert_called_once()
                 protocol.path.rename(path / "Перемещённый.xltm")
                 launch.reset_mock()
                 error.reset_mock()
                 dialog.open_excel_btn.click()
+                self.wait_for_import(main)
                 launch.assert_not_called()
                 self.assertEqual(error.call_args.args[2],
                                  "Не удалось открыть исходный протокол. Проверьте, существует ли файл.")
@@ -406,7 +410,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertNotIn("срок поверки средства истёк", " ".join(record.data_issues).lower())
             self.assertIn("Срок поверки средства истёк", " ".join(record.registry_issues))
             self.assertNotIn("владельца", " ".join(record.registry_issues))
-            self.assertEqual(len(main.requests), 2)
+            self.assertEqual(len(main.workspace.requests), 2)
             for prefix in ("/mit?number=56560-14", "/mieta?", "/vri?", "/vri/1-41"):
                 self.assertTrue(any(url.startswith(prefix) for url in server.calls), prefix)
             self.assertFalse(any("11111-11" in url or "22222-22" in url for url in server.calls))
@@ -437,9 +441,9 @@ class InterfaceTests(unittest.TestCase):
                     fixture(file, "Дата", "001B6", day=day, sticker="")
                     main.import_paths([file])
                     self.wait_for_import(main)
-                    self.assertFalse(main.requests)
+                    self.assertFalse(main.workspace.requests)
                     self.assertEqual(sum(server.calls.values()), 1)
-                    self.assertEqual(main.type_lookups["56560-14"].title, "Тип 56560-14")
+                    self.assertEqual(main.workspace.type_lookups["56560-14"].title, "Тип 56560-14")
                     self.assertFalse(main.can_export)
                     dialog = ProtocolDialog(main)
                     texts = "\n".join(widget.text() for widget in dialog.scroll.widget().findChildren(QLabel))
@@ -456,8 +460,8 @@ class InterfaceTests(unittest.TestCase):
             fixture(file, "Тип", "001B6", sticker="", customize=invalid_type)
             main.import_paths([file])
             self.wait_for_import(main)
-            self.assertFalse(main.type_numbers)
-            self.assertEqual([key[1] for key in main.requests], ["10000-10"])
+            self.assertFalse(main.workspace.type_numbers)
+            self.assertEqual([key[1] for key in main.workspace.requests], ["10000-10"])
             self.assertEqual(sum(server.calls.values()), 3)
             self.assertFalse(main.can_export)
             [record] = main.results
@@ -487,7 +491,7 @@ class InterfaceTests(unittest.TestCase):
             main.import_paths([unsupported.path, broken])
             self.wait_for_import(main)
             self.assertFalse(server.calls)
-            self.assertFalse(main.requests or main.type_numbers or main.results)
+            self.assertFalse(main.workspace.requests or main.workspace.type_numbers or main.results)
             for protocol in main.protocols:
                 dialog = ProtocolDialog(main, protocol)
                 texts = "\n".join(widget.text() for widget in dialog.scroll.widget().findChildren(QLabel))
@@ -623,7 +627,7 @@ class InterfaceTests(unittest.TestCase):
             main.protocols = [p]
             self.verify_protocols(main)
             self.assertTrue(main.can_export)
-            main.type_lookups["56560-14"] = TypeLookup(issue="В реестре не найден точный тип СИ 56560-14.")
+            main.workspace.type_lookups["56560-14"] = TypeLookup(issue="В реестре не найден точный тип СИ 56560-14.")
             main.recheck()
             self.assertEqual(main.source_model.rows[0][1][-1], "Требуется исправление")
             type_dialog = ProtocolDialog(main, p)
@@ -632,8 +636,8 @@ class InterfaceTests(unittest.TestCase):
             self.assertFalse(main.can_export)
             item = p.equipment[0]
             key = lookup_key(item, p.fields["verification_date"].value)
-            main.type_lookups["56560-14"] = TypeLookup(title="Термопреобразователи сопротивления")
-            main.lookups[key] = EquipmentLookup("unavailable", "Не удалось подключиться к реестру")
+            main.workspace.type_lookups["56560-14"] = TypeLookup(title="Термопреобразователи сопротивления")
+            main.workspace.lookups[key] = EquipmentLookup("unavailable", "Не удалось подключиться к реестру")
             main.recheck()
             self.assertEqual(main.source_model.rows[0][1][-1], "Не удалось проверить")
             self.assertFalse(main.results[0].data_issues)
@@ -682,7 +686,7 @@ class InterfaceTests(unittest.TestCase):
             self.wait_for_import(main)
             self.assertTrue(any("/mit?number=34039-07" in url for url in server.calls))
             self.assertEqual(sum(server.calls.values()), 3)
-            self.assertEqual(main.type_lookups, {"34039-07": TypeLookup(title="Тип 34039-07")})
+            self.assertEqual(main.workspace.type_lookups, {"34039-07": TypeLookup(title="Тип 34039-07")})
             self.assertFalse(main.export_btn.isEnabled())
             preview = ProtocolDialog(main)
             texts = "\n".join(label.text() for label in preview.findChildren(QLabel))
@@ -729,7 +733,7 @@ class InterfaceTests(unittest.TestCase):
                 "mi_modification": "Другое исполнение А1", "verification_date": "2025-01-01",
                 "valid_date": "2027-01-01", "applicability": True,
             }])
-            main.lookups[lookup_key(item, day.isoformat())] = lookup_equipment(item, day, client)
+            main.workspace.lookups[lookup_key(item, day.isoformat())] = lookup_equipment(item, day, client)
             main.recheck()
             preview = ProtocolDialog(main)
             texts = "\n".join(label.text() for label in preview.findChildren(QLabel))
@@ -738,7 +742,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertTrue(main.can_export)
 
             client.verifications[0]["mi_number"] = "не совпадает"
-            main.lookups[lookup_key(item, day.isoformat())] = lookup_equipment(item, day, client)
+            main.workspace.lookups[lookup_key(item, day.isoformat())] = lookup_equipment(item, day, client)
             main.recheck()
             texts = "\n".join(label.text() for label in preview.scroll.widget().findChildren(QLabel))
             for value in ("Учебное средство:", "ФИФ ОЕИ не подтвердил", "Оборудование!A2:E2"):
@@ -902,7 +906,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertFalse(main.can_export)
             overview.close()
 
-    def test_source_timer_marks_changes_without_reading_workbooks_or_calling_registry(self):
+    def test_manual_reload_detects_replacement_without_rereading_other_protocols(self):
         with TemporaryDirectory() as directory, registry_http() as server:
             root = Path(directory)
             main = self.window(root, online=True, registry_session=RegistrySession(opener=server.opener))
@@ -924,28 +928,16 @@ class InterfaceTests(unittest.TestCase):
             replacement.path.replace(watched)
             with patch("arshin_generator.ui.main.read_protocol", wraps=read_protocol) as reader, \
                     patch.object(model, "beginResetModel", wraps=model.beginResetModel) as reset:
-                main.source_timer.timeout.emit()
-                self.wait_for_scan(main)
                 reader.assert_not_called()
-                reset.assert_not_called()
                 self.assertEqual(tuple(main.protocols), original)
-                self.assertEqual(main.file_issues, {watched: CHANGED})
-                self.assertEqual(model.marked_paths, {files[8]})
-                self.assertEqual([i.row() for i in main.source.selectionModel().selectedRows()], [10])
-                self.assertEqual(scrollbar.value(), position)
-                self.assertEqual(server.calls, count)
-                self.assertFalse(main.export_btn.isEnabled())
-                self.assertTrue(main.pdf.action.isEnabled())
-                self.assertIn("Готово 11", main.summary.text())
-                preview = ProtocolDialog(main, main.protocols[10])
-                texts = "\n".join(label.text() for label in preview.scroll.widget().findChildren(QLabel))
-                self.assertIn("данные предыдущего чтения", texts)
-                self.assertIn("Исходный файл Excel изменён", texts)
-                preview.close()
                 main.recheck_btn.click()
                 self.wait_for_import(main)
                 reader.assert_called_once_with(watched)
-                self.assertFalse(main.file_issues)
+                reset.assert_not_called()
+                self.assertEqual(model.marked_paths, {files[8]})
+                self.assertEqual([i.row() for i in main.source.selectionModel().selectedRows()], [10])
+                self.assertEqual(scrollbar.value(), position)
+                self.assertFalse(main.workspace.file_issues)
                 self.assertIs(main.protocols[9], original[9])
                 self.assertEqual(main.protocols[10].number, "Исправленный")
                 self.assertTrue(main.can_export)
@@ -953,14 +945,11 @@ class InterfaceTests(unittest.TestCase):
 
             saved = watched.with_name("moved.xlsx")
             watched.rename(saved)
-            main.source_timer.timeout.emit()
-            self.wait_for_scan(main)
-            self.assertEqual(main.file_issues[watched], UNAVAILABLE)
+            main.reload_protocols()
+            self.wait_for_import(main)
+            self.assertEqual(main.workspace.file_issues[watched], UNAVAILABLE)
             self.assertEqual(len(main.protocols), 12)
             saved.rename(watched)
-            main.source_timer.timeout.emit()
-            self.wait_for_scan(main)
-            self.assertEqual(main.file_issues[watched], RESTORED)
             self.assertFalse(main.can_export)
             main.reload_protocols()
             self.wait_for_import(main)
@@ -968,13 +957,13 @@ class InterfaceTests(unittest.TestCase):
             model.setData(model.index(8, 0), Qt.CheckState.Unchecked, Qt.ItemDataRole.CheckStateRole)
             model.setData(model.index(10, 0), Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole)
             main.remove_protocols()
-            with patch("arshin_generator.ui.main.observe", wraps=observe) as metadata:
-                main.source_timer.timeout.emit()
-                self.wait_for_scan(main)
-            self.assertEqual(metadata.call_count, 11)
-            self.assertNotIn(watched, [call.args[0] for call in metadata.call_args_list])
+            with patch("arshin_generator.ui.main.read_protocol", wraps=read_protocol) as reader:
+                main.reload_protocols(full=True)
+                self.wait_for_import(main)
+            self.assertEqual(reader.call_count, 11)
+            self.assertNotIn(watched, [call.args[0] for call in reader.call_args_list])
 
-    def test_slow_metadata_check_does_not_block_event_loop_and_is_released_on_close(self):
+    def test_slow_manual_metadata_check_does_not_block_event_loop(self):
         entered, release = Event(), Event()
 
         def inaccessible(_):
@@ -989,18 +978,18 @@ class InterfaceTests(unittest.TestCase):
             self.verify_protocols(main)
             main.show()
             event_loop_alive = []
-            with patch("arshin_generator.ui.main.observe", side_effect=inaccessible):
-                main.source_timer.timeout.emit()
-                self.assertTrue(entered.wait(2))
-                QTimer.singleShot(0, lambda: event_loop_alive.append(True))
-                QTest.qWait(20)
-                self.assertTrue(event_loop_alive)
-                main.close()
-                self.assertFalse(main.source_timer.isActive())
-                self.assertTrue(main.closing_after_scan)
-                release.set()
-                self.wait_for_scan(main)
-            self.assertFalse(main.isVisible())
+            with patch("arshin_generator.source_files.observe", side_effect=inaccessible):
+                main.reload_protocols()
+                try:
+                    self.assertTrue(entered.wait(2))
+                    QTimer.singleShot(0, lambda: event_loop_alive.append(True))
+                    QTest.qWait(20)
+                    self.assertTrue(event_loop_alive)
+                    self.assertTrue(main.busy)
+                finally:
+                    release.set()
+                    self.wait_for_import(main)
+            self.assertTrue(main.close())
 
     def test_selective_and_full_reload_excel_read_counts(self):
         with TemporaryDirectory() as directory:
@@ -1135,7 +1124,7 @@ class InterfaceTests(unittest.TestCase):
                     self.wait_for_import(main)
                 self.assertEqual(chooser.call_count, 0 if phase in {"before", "unavailable"} else 1)
                 self.assertFalse(main.can_export)
-                self.assertEqual(main.file_issues, {protocol.path: UNAVAILABLE if phase == "unavailable" else CHANGED})
+                self.assertEqual(main.workspace.file_issues, {protocol.path: UNAVAILABLE if phase == "unavailable" else CHANGED})
                 self.assertIn("Нажмите «Перепроверить»", main.notice.text())
                 self.assertEqual(output.read_bytes(), previous)
                 self.assertFalse(main.storage.history())
@@ -1164,7 +1153,7 @@ class InterfaceTests(unittest.TestCase):
                 main.export_btn.click()
                 self.wait_for_import(main)
                 chooser.assert_not_called()
-            self.assertEqual(main.file_issues, {protocol.path: CHANGED})
+            self.assertEqual(main.workspace.file_issues, {protocol.path: CHANGED})
             self.assertFalse(main.can_export or main.storage.history())
 
     def test_year_editor_saves_batch_and_individual_years_then_exports_after_reload(self):
@@ -1844,7 +1833,7 @@ class InterfaceTests(unittest.TestCase):
             item = etalon()
             protocol.equipment = [item]
             main.protocols = [protocol]
-            main.type_lookups["56560-14"] = TypeLookup(title="Термопреобразователи сопротивления")
+            main.workspace.type_lookups["56560-14"] = TypeLookup(title="Термопреобразователи сопротивления")
             day = date.fromisoformat(protocol.fields["verification_date"].value)
             first = ("41", "32777.06.2Р.01000001", "ГПС 1")
             second = ("42", "32777.06.2Р.01000002", "ГПС 2")
@@ -1856,7 +1845,7 @@ class InterfaceTests(unittest.TestCase):
             found = lookup_equipment(item, day, FixtureClient(cases))
             self.assertEqual(found.state, "choice")
             key = lookup_key(item, day.isoformat())
-            main.lookups[key] = found
+            main.workspace.lookups[key] = found
             main.recheck()
             dialog = ProtocolDialog(main, protocol)
             texts = "\n".join(label.text() for label in dialog.scroll.widget().findChildren(QLabel))
@@ -1872,7 +1861,7 @@ class InterfaceTests(unittest.TestCase):
             number = first[1].replace("Р", "P")
             changed = replace(item, source_id=number, type_number="", registration=number)
             protocol.equipment = [changed]
-            main.lookups[lookup_key(changed, day.isoformat())] = lookup_equipment(changed, day, FixtureClient(cases))
+            main.workspace.lookups[lookup_key(changed, day.isoformat())] = lookup_equipment(changed, day, FixtureClient(cases))
             main.recheck()
             texts = "\n".join(label.text() for label in dialog.scroll.widget().findChildren(QLabel))
             self.assertEqual(texts.count("ФИФ ОЕИ не подтвердил средство поверки с указанными реквизитами"), 1)

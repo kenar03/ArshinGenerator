@@ -1,4 +1,3 @@
-from collections import defaultdict
 from datetime import date
 from getpass import getuser
 import logging
@@ -7,7 +6,7 @@ from pathlib import Path
 import re
 import sqlite3
 
-from PySide6.QtCore import QStandardPaths, QThread, QTimer, Qt, Signal
+from PySide6.QtCore import QModelIndex, QStandardPaths, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QBoxLayout, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QMainWindow, QMenu, QToolButton,
@@ -18,10 +17,9 @@ from .. import APP_NAME
 from ..arshin import automatic_paths, export, format_packets, split_paths
 from ..domain import CHECKING, CORRECTION, READY, RECHECK, UNVERIFIED
 from ..readers import EXTENSIONS, read_protocol
-from ..registry import has_registry_identity, lookup_key, resolve_many
+from ..registry import resolve_many
 from ..source_files import (CHANGED, SOURCE_MESSAGES, StaleSources, absolute_path, check_content, check_stamps,
-                            observe, paths_to_reload, source_issue)
-from ..validation import assess_registry, check, empty_protocol_issues, registry_inputs
+                            paths_to_reload)
 from ..verification import RegistrySession
 from .common import apply_dialog_icon, button, fit_window, label, message, selected, table
 from .file_tasks import FileTask
@@ -29,9 +27,7 @@ from .protocol_list import ProtocolCheckDelegate, ProtocolHeader, ProtocolTableM
 from .protocols import ProtocolDialog
 from .pdf import PdfControls
 from .workflow import laboratory_settings
-
-SOURCE_POLL_MS = 2000
-
+from .workspace_tabs import WorkspaceTabs
 
 class RegistryExpired(Exception):
     pass
@@ -44,6 +40,7 @@ class ImportThread(QThread):
         super().__init__(parent)
         self.paths = paths
         self.storage = storage
+        self.workspace_id = parent.workspace.id
         self.audit_failed = False
         self.folder_failed = False
         self.no_files = False
@@ -109,6 +106,7 @@ class RegistryCheckThread(QThread):
         self.force = force
         self.storage = parent.storage
         self.entries = parent.entries
+        self.workspace_id = parent.workspace.id
 
     def run(self):
         lookups, types = self.session.check(self.requests, self.type_numbers, self.isInterruptionRequested, force=self.force)
@@ -141,28 +139,20 @@ class MainWindow(QMainWindow):
         self.schema = schema
         self.online = online
         self.registry = registry_session or RegistrySession(storage=storage)
-        self.protocols = []
-        self.results = []
+        self.tabs = WorkspaceTabs(self)
         self.thread = None
         self.lookup_thread = None
-        self.scan_thread = None
+        self.source_open_task = None
         self.xml_thread = None
         self.xml_callback = None
         self.exporting = False
-        self.closing_after_scan = False
-        self.file_issues = {}
         self.after_registry_check = None
         self.registry_report = None
         self.reload_notice_pending = None
-        self.lookups = {}
-        self.type_lookups = {}
         self.expiry_timer = QTimer(self)
         self.expiry_timer.setSingleShot(True)
         self.expiry_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.expiry_timer.timeout.connect(self.recheck)
-        self.source_timer = QTimer(self)
-        self.source_timer.setInterval(SOURCE_POLL_MS)
-        self.source_timer.timeout.connect(self.scan_sources)
         self.setWindowTitle(APP_NAME)
         self.setMinimumSize(680, 440)
         fit_window(self, 900, 600)
@@ -178,6 +168,8 @@ class MainWindow(QMainWindow):
         self.settings_btn = button("Настройки", self.laboratory_settings)
         header.addWidget(self.settings_btn, alignment=Qt.AlignmentFlag.AlignTop)
         layout.addLayout(header)
+
+        layout.addLayout(self.tabs.layout)
 
         self.action_bar = QHBoxLayout()
         self.file_actions = QHBoxLayout()
@@ -227,7 +219,9 @@ class MainWindow(QMainWindow):
         sizes.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         sizes.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         sizes.select_all.clicked.connect(self.source_model.set_all_checked)
-        self.source_model.marks_changed.connect(self.update_marks)
+        self.source_model.marks_changed.connect(self.changed_marks)
+        self.source.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.source.customContextMenuRequested.connect(self.tabs.protocol_menu)
         self.source.verticalHeader().setDefaultSectionSize(36)
         layout.addWidget(self.source, 1)
         self.source.doubleClicked.connect(self.open_row)
@@ -242,13 +236,31 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.pdf.footer)
         QShortcut(QKeySequence("Ctrl+O"), self, activated=self.pick_files)
         QShortcut(QKeySequence(Qt.Key.Key_Delete), self, activated=self.remove_protocols)
-        self.recheck()
+        self.recheck(restore_view=True)
+
+    @property
+    def workspace(self):
+        return self.tabs.active
+
+    @property
+    def protocols(self):
+        return self.workspace.protocols
+
+    @protocols.setter
+    def protocols(self, protocols):
+        self.workspace.protocols = protocols
+
+    @property
+    def results(self):
+        return self.workspace.results
 
     @property
     def busy(self):
-        return self.thread is not None or self.lookup_thread is not None or self.exporting
+        return (self.thread is not None or self.lookup_thread is not None or self.source_open_task is not None
+                or self.exporting)
 
     def set_notice(self, text):
+        self.workspace.notice = text
         self.notice.setText(text)
         self.notice.setVisible(bool(text))
 
@@ -261,7 +273,7 @@ class MainWindow(QMainWindow):
         self.action_bar.setDirection(direction)
 
     def closeEvent(self, event):
-        if self.pdf.thread is not None:
+        if self.pdf.busy:
             self.pdf.status.setToolTip("Дождитесь окончания создания PDF.")
             event.ignore()
             return
@@ -271,14 +283,9 @@ class MainWindow(QMainWindow):
                 self.after_registry_check = None
                 self.lookup_thread.requestInterruption()
             event.ignore()
-        elif self.scan_thread is not None:
-            self.source_timer.stop()
-            self.closing_after_scan = True
-            self.scan_thread.requestInterruption()
-            event.ignore()
         else:
-            self.source_timer.stop()
             self.expiry_timer.stop()
+            self.tabs.save()
             super().closeEvent(event)
 
     def dragEnterEvent(self, event):
@@ -314,8 +321,8 @@ class MainWindow(QMainWindow):
             self.start_import(tuple(paths))
 
     def reload_protocols(self, *, full=False):
-        if self.protocols and not self.busy:
-            self.start_import((), reload=(tuple(self.protocols), self.file_issues.copy(), full))
+        if self.workspace.protocols and not self.busy:
+            self.start_import((), reload=(tuple(self.workspace.protocols), self.workspace.file_issues.copy(), full))
 
     def start_import(self, paths, *, reload=None):
         self.set_notice("Проверяем сохранённые книги Excel…" if reload else "Читаем протоколы…")
@@ -326,37 +333,40 @@ class MainWindow(QMainWindow):
         self.thread.start()
 
     def append_protocols(self, incoming):
+        workspace = self.tabs.workspaces[self.thread.workspace_id]
         if self.thread.reload:
             replacements = {p.path: p for p in incoming}
-            self.protocols = [replacements.get(p.path, p) for p in self.protocols]
+            workspace.protocols = [replacements.get(p.path, p) for p in workspace.protocols]
             for protocol in incoming:
-                self.update_source_after_read(protocol)
+                self.update_source_after_read(workspace, protocol)
             return
-        paths = {protocol.path: index for index, protocol in enumerate(self.protocols)}
-        digests = {protocol.digest: index for index, protocol in enumerate(self.protocols) if protocol.digest}
+        paths = {protocol.path: index for index, protocol in enumerate(workspace.protocols)}
+        digests = {protocol.digest: index for index, protocol in enumerate(workspace.protocols) if protocol.digest}
         for protocol in incoming:
             index = paths.get(protocol.path)
             if protocol.digest in digests and digests[protocol.digest] != index:
                 continue
             if index is None:
-                index = len(self.protocols)
+                index = len(workspace.protocols)
                 paths[protocol.path] = index
-                self.protocols.append(protocol)
+                workspace.protocols.append(protocol)
             else:
-                digests.pop(self.protocols[index].digest, None)
-                self.protocols[index] = protocol
+                digests.pop(workspace.protocols[index].digest, None)
+                workspace.protocols[index] = protocol
             if protocol.digest:
                 digests[protocol.digest] = index
-            self.update_source_after_read(protocol)
+            self.update_source_after_read(workspace, protocol)
 
-    def update_source_after_read(self, protocol):
+    @staticmethod
+    def update_source_after_read(workspace, protocol):
         if protocol.source_problem:
-            self.file_issues[protocol.path] = protocol.source_problem
+            workspace.file_issues[protocol.path] = protocol.source_problem
         else:
-            self.file_issues.pop(protocol.path, None)
+            workspace.file_issues.pop(protocol.path, None)
 
     def import_finished(self):
         task = self.thread
+        assert task.workspace_id == self.workspace.id
         audit_failed = task.audit_failed
         folder_failed = task.folder_failed
         reload = self.thread.reload is not None
@@ -368,97 +378,41 @@ class MainWindow(QMainWindow):
             self.set_notice("В выбранной папке нет книг Excel.")
         elif audit_failed:
             self.recheck()
-            prior = {p.path: p for p in self.protocols}
+            prior = {p.path: p for p in self.workspace.protocols}
             self.mark_sources({p.path: p.source_problem or CHANGED for p in task.read_protocols
                                if (old := prior.get(p.path)) and
                                (p.source_stamp != old.source_stamp or p.digest != old.digest or p.source_problem)})
             self.set_notice("Не удалось записать историю импорта. Проверьте доступ к папке данных.")
         else:
             self.reload_notice_pending = reread if reload else None
+            self.tabs.save()
             self.start_registry_checks(retry_failed=reload)
         if folder_failed:
             message(self, "Выбор папки", "Не удалось открыть выбранную папку.", error=True)
 
-    def scan_sources(self):
-        if self.scan_thread is not None or self.thread is not None or self.exporting or not self.protocols:
-            return
-        protocols = tuple(self.protocols)
-
-        def scan(stopped):
-            observations = []
-            for protocol in protocols:
-                if stopped():
-                    break
-                observations.append((protocol, observe(protocol.path)))
-            return observations
-
-        self.scan_thread = FileTask(scan, self)
-        self.scan_thread.finished.connect(self.sources_scanned)
-        self.scan_thread.start()
-
-    def sources_scanned(self):
-        task, self.scan_thread = self.scan_thread, None
-        task.deleteLater()
-        if self.closing_after_scan:
-            self.closing_after_scan = False
-            self.close()
-            return
-        if task.error:
-            logging.error("Не удалось проверить состояние файлов Excel", exc_info=task.error)
-            return
-        if self.thread is not None:
-            return
-        current = {p.path: p for p in self.protocols}
-        issues = {}
-        for protocol, stamp in task.value:
-            if current.get(protocol.path) is protocol:
-                issue = source_issue(protocol.source_stamp, stamp, self.file_issues.get(protocol.path))
-                if issue:
-                    issues[protocol.path] = issue
-        self.mark_sources(issues)
-
-    def mark_sources(self, issues):
+    def mark_sources(self, issues, *, workspace=None):
+        workspace = self.workspace if workspace is None else workspace
         changed = False
         for path, issue in issues.items():
-            if self.file_issues.get(path) != issue:
-                self.file_issues[path] = issue
+            if workspace.file_issues.get(path) != issue:
+                workspace.file_issues[path] = issue
                 logging.info("%s [%s]", SOURCE_MESSAGES[issue], path)
                 changed = True
         if changed:
-            self.render(clear_notice=False)
+            if workspace is self.workspace:
+                self.render(clear_notice=False)
             self.checked.emit()
 
-    def check_inputs(self):
+    def check_inputs(self, workspace):
         self.entries = self.storage.entries()
         self.confirmations = self.storage.confirmations()
         self.laboratory = self.storage.laboratory()
-        local = check(self.protocols, self.confirmations, self.entries, laboratory=self.laboratory,
-                      check_registry=False)
-        self.local_group = defaultdict(list)
-        for record in local:
-            self.local_group[id(record.protocol)].append(record)
-        self.source_issues = {id(p): empty_protocol_issues(p, self.laboratory, self.confirmations)
-                              for p in self.protocols if not self.local_group[id(p)]}
-        self.requests = {}
-        self.type_numbers = set()
-        for protocol in self.protocols:
-            number, when = registry_inputs(protocol)
-            if number:
-                self.type_numbers.add(number)
-            if when:
-                day = when.isoformat()
-                self.requests.update((lookup_key(item, day), (item, when)) for item in protocol.equipment
-                                     if has_registry_identity(item))
-
-    @staticmethod
-    def complete(protocol, records):
-        return (not protocol.error and bool(protocol.reader and records) and len(records) == protocol.declared
-                and not any(record.blockers for record in records))
+        workspace.prepare(self.confirmations, self.entries, self.laboratory)
 
     def schedule_expiry(self):
         self.expiry_timer.stop()
         if self.online and not self.busy:
-            expiry = self.registry.next_expiry(self.requests, self.type_numbers)
+            expiry = self.registry.next_expiry(self.workspace.requests, self.workspace.type_numbers)
             if expiry is not None:
                 self.expiry_timer.start(max(1, ceil((expiry - self.registry.clock()) * 1_000)))
 
@@ -468,13 +422,13 @@ class MainWindow(QMainWindow):
     def start_registry_checks(self, *, retry=None, retry_failed=False, after_check=None, force=False):
         if self.busy:
             return False
-        self.check_inputs()
+        self.check_inputs(self.workspace)
         if force:
-            requests, type_numbers = self.requests, self.type_numbers
+            requests, type_numbers = self.workspace.requests, self.workspace.type_numbers
         else:
             if retry_failed:
-                retry = self.requests, self.type_numbers
-            requests, type_numbers = self.registry.pending(self.requests, self.type_numbers, retry)
+                retry = self.workspace.requests, self.workspace.type_numbers
+            requests, type_numbers = self.registry.pending(self.workspace.requests, self.workspace.type_numbers, retry)
         if not self.online or not (requests or type_numbers):
             self.recheck(inputs_checked=True)
             self.finish_reload()
@@ -501,6 +455,7 @@ class MainWindow(QMainWindow):
         self.registry_refreshed.emit(text)
 
     def registry_checks_finished(self):
+        assert self.lookup_thread.workspace_id == self.workspace.id
         force = self.lookup_thread.force
         self.lookup_thread.deleteLater()
         self.lookup_thread = None
@@ -534,15 +489,15 @@ class MainWindow(QMainWindow):
     def finish_reload(self):
         if self.reload_notice_pending is not None:
             reread, self.reload_notice_pending = self.reload_notice_pending, None
-            self.set_notice(f"Перечитано протоколов: {reread} · Без повторного чтения: {len(self.protocols) - reread}. "
+            self.set_notice(f"Перечитано протоколов: {reread} · Без повторного чтения: {len(self.workspace.protocols) - reread}. "
                             "Несохранённые изменения не учтены.")
             logging.info("Повторная проверка: протоколов=%d, приборов=%d, ошибок чтения=%d, готовых протоколов=%d",
-                         len(self.protocols), len(self.results), sum(bool(p.error) for p in self.protocols),
-                         sum(self.protocol_ready(p) for p in self.protocols))
+                         len(self.workspace.protocols), len(self.workspace.results), sum(bool(p.error) for p in self.workspace.protocols),
+                         sum(self.workspace.ready(p) for p in self.workspace.protocols))
 
     def continue_export(self, save):
-        if self.file_issues:
-            self.reject_stale_export(self.file_issues.copy())
+        if self.workspace.file_issues:
+            self.reject_stale_export(self.workspace.file_issues.copy())
         elif self.can_export:
             save()
         elif self.can_refresh_for_export():
@@ -550,61 +505,54 @@ class MainWindow(QMainWindow):
         else:
             self.set_notice("XML не сформирован. Откройте просмотр, чтобы проверить сведения ФИФ ОЕИ.")
 
-    def recheck(self, *, inputs_checked=False):
+    def refresh_workspace(self, workspace, *, inputs_checked=False):
         if not inputs_checked:
-            self.check_inputs()
+            self.check_inputs(workspace)
         if self.online:
-            self.lookups, self.type_lookups = self.registry.snapshot(self.requests, self.type_numbers)
-        self.registry_assessments = {}
-        self.group = {}
-        for protocol in self.protocols:
-            key = id(protocol)
-            assessment = assess_registry(protocol, self.entries, self.lookups, types=self.type_lookups)
-            self.registry_assessments[key] = assessment
-            self.group[key] = assessment.apply(self.local_group[key])
-        self.results = [record for protocol in self.protocols for record in self.group[id(protocol)]]
-        if self.protocols and not self.source_timer.isActive():
-            self.source_timer.start()
-        elif not self.protocols:
-            self.source_timer.stop()
-        self.render()
+            workspace.lookups, workspace.type_lookups = self.registry.snapshot(workspace.requests, workspace.type_numbers)
+        workspace.assess(self.entries)
+
+    def recheck(self, *, inputs_checked=False, restore_view=False):
+        self.refresh_workspace(self.workspace, inputs_checked=inputs_checked)
+        self.render(restore_view=restore_view)
         self.schedule_expiry()
         self.checked.emit()
 
     @property
     def can_export(self):
-        return not self.busy and bool(self.protocols) and all(self.protocol_ready(p) for p in self.protocols)
-
-    def protocol_ready(self, protocol):
-        return (protocol.source_stamp is not None and protocol.path not in self.file_issues
-                and self.complete(protocol, self.group[id(protocol)]))
+        return not self.busy and bool(self.workspace.protocols) and all(self.workspace.ready(p) for p in self.workspace.protocols)
 
     def can_refresh_for_export(self):
         return (
-            self.online and not self.busy and bool(self.protocols)
-            and not self.file_issues
-            and all(self.complete(p, self.local_group[id(p)]) for p in self.protocols)
-            and not any(assessment.issues for assessment in self.registry_assessments.values())
-            and any(self.registry.pending(self.requests, self.type_numbers, (self.requests, self.type_numbers)))
+            self.online and not self.busy and bool(self.workspace.protocols)
+            and not self.workspace.file_issues
+            and all(self.workspace.complete(p, self.workspace.local_group[id(p)]) for p in self.workspace.protocols)
+            and not any(assessment.issues for assessment in self.workspace.registry_assessments.values())
+            and any(self.registry.pending(self.workspace.requests, self.workspace.type_numbers, (self.workspace.requests, self.workspace.type_numbers)))
         )
 
-    def state(self, protocol, records):
-        if protocol.path in self.file_issues:
+    def state(self, protocol, *, workspace=None):
+        workspace = workspace if workspace is not None else self.workspace
+        if protocol.restore_pending or protocol.path in workspace.file_issues:
             return RECHECK
-        if self.thread is not None or self.lookup_thread is not None:
+        if workspace is self.workspace and (self.thread is not None or self.lookup_thread is not None):
             return CHECKING
-        assessment = self.registry_assessments[id(protocol)]
-        if not self.complete(protocol, self.local_group[id(protocol)]) or assessment.issues:
+        assessment = workspace.registry_assessments[id(protocol)]
+        if not workspace.complete(protocol, workspace.local_group[id(protocol)]) or assessment.issues:
             return CORRECTION
-        if self.protocol_ready(protocol):
+        if workspace.ready(protocol):
             return READY
         return UNVERIFIED if assessment.retryable else RECHECK
 
     def update_marks(self):
         select_all = self.source.horizontalHeader().select_all
         select_all.setCheckState(self.source_model.all_check_state())
-        select_all.setEnabled(bool(self.protocols) and not self.busy)
+        select_all.setEnabled(bool(self.workspace.protocols) and not self.busy)
         self.remove_btn.setEnabled(bool(self.source_model.marked_paths) and not self.busy)
+
+    def changed_marks(self):
+        self.update_marks()
+        self.tabs.save()
 
     def remove_protocols(self):
         if self.busy:
@@ -612,33 +560,41 @@ class MainWindow(QMainWindow):
         removed = self.source_model.marked_paths
         if not removed:
             return
-        self.protocols = [p for p in self.protocols if p.path not in removed]
-        for path in removed:
-            self.file_issues.pop(path, None)
+        self.workspace.remove(removed)
         self.recheck()
+        self.tabs.save()
 
-    def render(self, *, clear_notice=True):
-        chosen = selected(self.source)
-        scroll = self.source.verticalScrollBar()
-        position = scroll.value()
+    def render(self, *, clear_notice=True, restore_view=False):
+        horizontal, vertical = self.source.horizontalScrollBar(), self.source.verticalScrollBar()
+        if restore_view:
+            chosen_path = self.workspace.selected
+            position = self.workspace.scroll
+            self.source.clearSelection()
+            self.source.setCurrentIndex(QModelIndex())
+            self.source_model.set_marks(self.workspace.marks)
+        else:
+            chosen = selected(self.source)
+            chosen_path = chosen.path if chosen else None
+            position = horizontal.value(), vertical.value()
         rows = []
-        for protocol in self.protocols:
-            records = self.group[id(protocol)]
+        for protocol in self.workspace.protocols:
+            records = self.workspace.group[id(protocol)]
             rows.append((protocol, ("", protocol.number or protocol.path.name, protocol.reader_name,
                                     protocol.declared or len(records),
-                                    self.state(protocol, records))))
+                                    self.state(protocol))))
         reset = self.source_model.update(rows)
-        if reset and chosen:
+        if (reset or restore_view) and chosen_path:
             for row, (protocol, _) in enumerate(rows):
-                if protocol.path == chosen.path:
+                if protocol.path == chosen_path:
                     self.source.selectRow(row)
                     break
-        if reset:
-            scroll.setValue(position)
+        if reset or restore_view:
+            horizontal.setValue(position[0])
+            vertical.setValue(position[1])
         self.update_marks()
-        ready = sum(len(self.group[id(protocol)]) for protocol in self.protocols
-                    if self.protocol_ready(protocol))
-        total = sum(len(protocol.instruments) for protocol in self.protocols)
+        ready = sum(len(self.workspace.group[id(protocol)]) for protocol in self.workspace.protocols
+                    if self.workspace.ready(protocol))
+        total = sum(len(protocol.instruments) for protocol in self.workspace.protocols)
         self.summary.setText(f"Протоколов {len(rows)}  ·  Приборов {total}  ·  Готово {ready}")
         self.empty.setVisible(not rows)
         self.source.setVisible(bool(rows))
@@ -646,14 +602,17 @@ class MainWindow(QMainWindow):
         self.recheck_btn.setEnabled(bool(rows) and not self.busy)
         self.settings_btn.setEnabled(not self.busy)
         self.preview_btn.setEnabled(bool(rows) and not self.busy)
+        self.tabs.update_controls()
         refreshable = self.can_refresh_for_export()
         self.export_btn.setEnabled(self.can_export or refreshable)
         self.export_btn.setToolTip(
             "Перед сохранением программа проверит сведения в ФИФ ОЕИ." if refreshable else
-            "Обновите исходные протоколы кнопкой «Перепроверить»." if self.file_issues else
+            "Обновите исходные протоколы кнопкой «Перепроверить»." if self.workspace.file_issues else
             "" if self.can_export else "Для выгрузки должны быть готовы все протоколы."
         )
-        if clear_notice and not self.busy:
+        if restore_view:
+            self.set_notice(self.workspace.notice)
+        elif clear_notice and not self.busy:
             self.set_notice("")
 
     def open_row(self, index):
@@ -667,7 +626,7 @@ class MainWindow(QMainWindow):
             dialog.deleteLater()
 
     def show_results(self):
-        if self.protocols and not self.busy:
+        if self.workspace.protocols and not self.busy:
             self.open_protocol(selected(self.source))
 
     def laboratory_settings(self):
@@ -708,13 +667,14 @@ class MainWindow(QMainWindow):
         if self.can_export:
             self.save_xml()
         elif self.can_refresh_for_export():
-            self.start_registry_checks(retry=(self.requests, self.type_numbers), after_check=self.save_xml)
+            self.start_registry_checks(retry=(self.workspace.requests, self.workspace.type_numbers), after_check=self.save_xml)
 
     def save_xml(self, destination=None, *, alternate_folder=None, refresh_after_dialog=True):
         if not self.can_export:
             return
-        protocols = tuple(self.protocols)
-        results = tuple(self.results)
+        workspace = self.workspace
+        protocols = tuple(workspace.protocols)
+        results = tuple(workspace.results)
         self.exporting = True
         self.expiry_timer.stop()
         self.render()
@@ -725,27 +685,29 @@ class MainWindow(QMainWindow):
             return format_packets(results, self.schema)
 
         def prepared(packets, error):
-            if error is not None or self.file_issues:
-                self.finish_xml(error or StaleSources(self.file_issues.copy()))
+            if error is not None or workspace.file_issues:
+                self.finish_xml(error or StaleSources(workspace.file_issues.copy()))
                 return
-            self.select_xml_output(protocols, packets, destination, alternate_folder, refresh_after_dialog)
+            self.select_xml_output(workspace, protocols, packets, destination, alternate_folder, refresh_after_dialog)
 
         self.start_xml_task(prepare, prepared)
 
     def start_xml_task(self, operation, completed):
         task = self.xml_thread = FileTask(operation, self)
+        task.workspace_id = self.workspace.id
         self.xml_callback = completed
         task.finished.connect(self.xml_task_finished)
         task.start()
 
     def xml_task_finished(self):
         task, self.xml_thread = self.xml_thread, None
+        assert task.workspace_id == self.workspace.id
         completed, self.xml_callback = self.xml_callback, None
         task.deleteLater()
         completed(task.value, task.error)
 
     def xml_stem(self):
-        name = self.protocols[0].number if len(self.protocols) == 1 else ""
+        name = self.workspace.protocols[0].number if len(self.workspace.protocols) == 1 else ""
         name = name or date.today().isoformat()
         return APP_NAME + "_" + re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).rstrip(". ")[:100]
 
@@ -758,7 +720,7 @@ class MainWindow(QMainWindow):
         return (split_paths(Path(chosen), stem, packet_count), None) if chosen else None
 
     def defer_stale_export(self, resume, refresh_after_dialog):
-        if not self.online or not any(self.registry.pending(self.requests, self.type_numbers)):
+        if not self.online or not any(self.registry.pending(self.workspace.requests, self.workspace.type_numbers)):
             return False
         if refresh_after_dialog:
             self.start_registry_checks(after_check=resume)
@@ -767,7 +729,7 @@ class MainWindow(QMainWindow):
             self.set_notice("Срок проверки сведений ФИФ ОЕИ истёк. Нажмите «Сформировать XML» ещё раз.")
         return True
 
-    def select_xml_output(self, protocols, packets, destination, alternate_folder, refresh_after_dialog):
+    def select_xml_output(self, workspace, protocols, packets, destination, alternate_folder, refresh_after_dialog):
         stem = self.xml_stem()
         try:
             automatic, configured_folder = self.storage.xml_output()
@@ -779,29 +741,29 @@ class MainWindow(QMainWindow):
         if not automatic and destination is None:
             self.finish_xml()
             return
-        if self.file_issues:
-            self.finish_xml(StaleSources(self.file_issues.copy()))
+        if workspace.file_issues:
+            self.finish_xml(StaleSources(workspace.file_issues.copy()))
             return
 
         def commit(folder=None):
             def resume():
                 self.save_xml(destination, alternate_folder=folder, refresh_after_dialog=False)
 
-            if self.online and any(self.registry.pending(self.requests, self.type_numbers)):
+            if self.online and any(self.registry.pending(workspace.requests, workspace.type_numbers)):
                 self.finish_xml()
                 self.defer_stale_export(resume, refresh_after_dialog)
                 return
 
             def check_registry():
-                if self.online and any(self.registry.pending(self.requests, self.type_numbers)):
+                if self.online and any(self.registry.pending(workspace.requests, workspace.type_numbers)):
                     raise RegistryExpired()
 
             def write(_):
                 verified = {}
 
                 def freshness_check():
-                    if self.file_issues:
-                        raise StaleSources(self.file_issues.copy())
+                    if workspace.file_issues:
+                        raise StaleSources(workspace.file_issues.copy())
                     check_registry()
 
                 def before_publish():
@@ -877,4 +839,4 @@ class MainWindow(QMainWindow):
                 logging.exception("Не удалось запомнить папку ручного сохранения")
         suffix = f" · файлов {len(files)}" if len(files) > 1 else ""
         location = files[0].parent if len(files) > 1 else files[0]
-        self.set_notice(f"XML сохранён: {len(self.results)} записей{suffix}\n{location}")
+        self.set_notice(f"XML сохранён: {len(self.workspace.results)} записей{suffix}\n{location}")

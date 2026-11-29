@@ -35,6 +35,8 @@ class PdfControls(QObject):
         super().__init__(window)
         self.window = window
         self.thread = None
+        self.selecting = False
+        self.workspace_id = None
         self.folder = None
         self.results = []
         self.action = QToolButton()
@@ -121,11 +123,28 @@ class PdfControls(QObject):
             return False
         return True if replace is not None and pressed is replace else None
 
+    @property
+    def busy(self):
+        return self.thread is not None or self.selecting
+
+    def show_workspace(self, workspace_id):
+        self.footer.setVisible(self.workspace_id == workspace_id)
+
     def start(self, paths=None):
-        if self.thread is not None:
+        if self.busy:
             return
+        workspace = self.window.workspace
+        self.selecting = True
+        self.window.tabs.update_controls()
+        try:
+            self.start_batch(workspace, paths)
+        finally:
+            self.selecting = False
+            self.window.tabs.update_controls()
+
+    def start_batch(self, workspace, paths):
         if paths is None:
-            paths = [protocol.path for protocol in self.window.protocols] or self.window.choose_input_files()
+            paths = [protocol.path for protocol in workspace.protocols] or self.window.choose_input_files()
         if not paths or (folder := self.destination()) is None:
             return
         try:
@@ -142,6 +161,7 @@ class PdfControls(QObject):
         ):
             self.window.storage.set_setting("pdf_folder", str(folder))
         self.folder = folder
+        self.workspace_id = workspace.id
         self.results = []
         self.details.hide()
         self.open.hide()
@@ -152,6 +172,7 @@ class PdfControls(QObject):
         self.status.setText("Подготавливаем экспорт PDF…")
         self.action.setEnabled(False)
         self.thread = PdfThread(self, jobs, replace)
+        self.thread.workspace_id = workspace.id
         self.thread.progress.connect(self.show_progress)
         self.thread.completed.connect(self.record_results)
         self.thread.finished.connect(self.finished)
@@ -165,6 +186,7 @@ class PdfControls(QObject):
         self.results = results
 
     def finished(self):
+        assert self.thread.workspace_id == self.window.workspace.id
         self.thread.deleteLater()
         self.thread = None
         counts = Counter(item.status for item in self.results)
@@ -173,6 +195,7 @@ class PdfControls(QObject):
         self.details.setVisible(bool(counts["error"] or counts["skipped"]))
         self.open.show()
         self.action.setEnabled(True)
+        self.window.tabs.update_controls()
 
     def show_details(self):
         notes = [f"{item.source.name} — {item.detail}" for item in self.results if item.detail]

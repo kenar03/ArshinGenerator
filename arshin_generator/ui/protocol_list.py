@@ -24,8 +24,13 @@ class ProtocolTableModel(TableModel):
             return False
         self.marked_paths.intersection_update(protocol.path for protocol, _ in rows)
         super().update(rows)
-        self.marks_changed.emit()
         return True
+
+    def set_marks(self, paths):
+        self.marked_paths = set(paths)
+        if self.rows:
+            self.dataChanged.emit(self.index(0, 0), self.index(len(self.rows) - 1, 0),
+                                  [Qt.ItemDataRole.CheckStateRole])
 
     def data(self, index, role):
         if index.isValid() and role == Qt.ItemDataRole.TextAlignmentRole:
