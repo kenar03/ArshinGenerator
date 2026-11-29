@@ -24,6 +24,9 @@ class Workspace:
     selected: Path | None = None
     scroll: tuple[int, int] = (0, 0)
     notice: str = ""
+    query: str = ""
+    status_filter: str = ""
+    search_index: dict[int, tuple[Protocol, str]] = field(default_factory=dict, repr=False)
     file_issues: dict = field(default_factory=dict)
     results: list[Result] = field(default_factory=list)
     local_group: dict = field(default_factory=dict)
@@ -36,6 +39,9 @@ class Workspace:
     type_lookups: dict = field(default_factory=dict)
 
     def prepare(self, confirmations, entries, laboratory):
+        if self.search_index:
+            retained = {id(protocol) for protocol in self.protocols}
+            self.search_index = {key: value for key, value in self.search_index.items() if key in retained}
         records = check(self.protocols, confirmations, entries, laboratory=laboratory, check_registry=False)
         self.local_group = defaultdict(list)
         for record in records:
@@ -66,6 +72,19 @@ class Workspace:
             self.registry_assessments[key] = assessment
             self.group[key] = assessment.apply(self.local_group[key])
             self.results.extend(self.group[key])
+
+    def matches_query(self, protocol, query):
+        if not query:
+            return True
+        key = id(protocol)
+        if key not in self.search_index:
+            fields = (protocol.fields.get(name) for name in ("type_number", "modification"))
+            values = (protocol.number, protocol.path.name, protocol.reader_name,
+                      *(datum.value for datum in fields if datum and datum.value is not None),
+                      *(instrument.raw or instrument.serial for instrument in protocol.instruments))
+            # Keep a reference to the indexed object so its identity cannot be reused after a reread.
+            self.search_index[key] = (protocol, "\0".join(str(value).casefold() for value in values))
+        return query in self.search_index[key][1]
 
     @staticmethod
     def complete(protocol, records):

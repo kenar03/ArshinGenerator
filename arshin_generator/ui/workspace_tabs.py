@@ -163,7 +163,7 @@ class WorkspaceTabs:
         menu.deleteLater()
 
     def protocol_menu(self, position):
-        if self.locked or not self.window.source_model.marked_paths or len(self.workspaces) < 2:
+        if self.locked or not self.window.source_model.visible_marks() or len(self.workspaces) < 2:
             return
         table = self.window.source
         menu = QMenu(table)
@@ -181,13 +181,14 @@ class WorkspaceTabs:
         if self.locked or target is None or target is self.active:
             return
         self.capture()
+        visible_marks = self.window.source_model.visible_marks()
         source = self.active
         target_paths = {p.path for p in target.protocols}
         target_digests = {p.digest for p in target.protocols if p.digest}
         accepted = set()
         duplicates = 0
         for protocol in source.protocols:
-            if protocol.path not in source.marks:
+            if protocol.path not in visible_marks:
                 continue
             if protocol.path in target_paths or protocol.digest and protocol.digest in target_digests:
                 duplicates += 1
@@ -203,6 +204,7 @@ class WorkspaceTabs:
             self.window.refresh_workspace(target)
             if move:
                 source.remove(accepted)
+                self.window.source_model.marked_paths.difference_update(accepted)
                 self.window.recheck()
             self.save()
         title = "Перемещено" if move else "Скопировано"

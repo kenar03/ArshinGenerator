@@ -6,10 +6,10 @@ from pathlib import Path
 import re
 import sqlite3
 
-from PySide6.QtCore import QModelIndex, QStandardPaths, QThread, QTimer, Qt, Signal
+from PySide6.QtCore import QEvent, QModelIndex, QSignalBlocker, QStandardPaths, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QBoxLayout, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QMainWindow, QMenu, QToolButton,
+    QBoxLayout, QComboBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLineEdit, QMainWindow, QMenu, QToolButton,
     QVBoxLayout, QWidget,
 )
 
@@ -23,11 +23,12 @@ from ..source_files import (CHANGED, SOURCE_MESSAGES, StaleSources, absolute_pat
 from ..verification import RegistrySession
 from .common import apply_dialog_icon, button, fit_window, label, message, selected, table
 from .file_tasks import FileTask
-from .protocol_list import ProtocolCheckDelegate, ProtocolHeader, ProtocolTableModel
+from .protocol_list import STATUS_FILTERS, ProtocolCheckDelegate, ProtocolHeader, ProtocolTableModel
 from .protocols import ProtocolDialog
 from .pdf import PdfControls
 from .workflow import laboratory_settings
 from .workspace_tabs import WorkspaceTabs
+from .window_preferences import restore_columns, restore_geometry, save_preferences
 
 class RegistryExpired(Exception):
     pass
@@ -149,6 +150,9 @@ class MainWindow(QMainWindow):
         self.after_registry_check = None
         self.registry_report = None
         self.reload_notice_pending = None
+        self.window_was_maximized = False
+        self.protocol_width_automatic = False
+        self.fitting_protocol_column = False
         self.expiry_timer = QTimer(self)
         self.expiry_timer.setSingleShot(True)
         self.expiry_timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -205,6 +209,21 @@ class MainWindow(QMainWindow):
         self.action_bar.addLayout(self.export_actions)
         layout.addLayout(self.action_bar)
 
+        search_row = QHBoxLayout()
+        self.search_input = QLineEdit()
+        self.search_input.setAccessibleName("Поиск по протоколам")
+        self.search_input.setPlaceholderText("Поиск по протоколам и номерам СИ…")
+        self.search_input.setClearButtonEnabled(True)
+        self.status_filter = QComboBox()
+        self.status_filter.setAccessibleName("Фильтр по состоянию")
+        for key, (caption, _) in STATUS_FILTERS.items():
+            self.status_filter.addItem(caption, key)
+        self.search_input.textChanged.connect(self.search_changed)
+        self.status_filter.currentIndexChanged.connect(self.search_changed)
+        search_row.addWidget(self.search_input, 1)
+        search_row.addWidget(self.status_filter)
+        layout.addLayout(search_row)
+
         self.empty = label("Добавьте протоколы Excel или перетащите их сюда.")
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.empty, 1)
@@ -217,7 +236,6 @@ class MainWindow(QMainWindow):
         sizes = self.source.horizontalHeader()
         sizes.setStretchLastSection(False)
         sizes.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        sizes.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         sizes.select_all.clicked.connect(self.source_model.set_all_checked)
         self.source_model.marks_changed.connect(self.changed_marks)
         self.source.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -235,7 +253,13 @@ class MainWindow(QMainWindow):
         layout.addLayout(footer)
         layout.addWidget(self.pdf.footer)
         QShortcut(QKeySequence("Ctrl+O"), self, activated=self.pick_files)
-        QShortcut(QKeySequence(Qt.Key.Key_Delete), self, activated=self.remove_protocols)
+        QShortcut(QKeySequence(Qt.Key.Key_Delete), self.source, activated=self.remove_protocols,
+                  context=Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self.protocol_width_automatic = not restore_columns(sizes, self.storage)
+        sizes.sectionResized.connect(self.protocol_column_resized)
+        restore_geometry(self, self.storage)
+        self.fit_protocol_column()
+        self.window_was_maximized = self.isMaximized()
         self.recheck(restore_view=True)
 
     @property
@@ -271,6 +295,21 @@ class MainWindow(QMainWindow):
                   + margins.left() + margins.right() + self.action_bar.spacing())
         direction = QBoxLayout.Direction.LeftToRight if event.size().width() >= needed else QBoxLayout.Direction.TopToBottom
         self.action_bar.setDirection(direction)
+        self.fit_protocol_column()
+
+    def fit_protocol_column(self):
+        if self.protocol_width_automatic:
+            header = self.source.horizontalHeader()
+            others = sum(header.sectionSize(i) for i in (0, 2, 3, 4))
+            self.fitting_protocol_column = True
+            try:
+                header.resizeSection(1, max(150, self.width() - others - 50))
+            finally:
+                self.fitting_protocol_column = False
+
+    def protocol_column_resized(self, column, _old, _new):
+        if column == 1 and not self.fitting_protocol_column:
+            self.protocol_width_automatic = False
 
     def closeEvent(self, event):
         if self.pdf.busy:
@@ -286,7 +325,14 @@ class MainWindow(QMainWindow):
         else:
             self.expiry_timer.stop()
             self.tabs.save()
+            save_preferences(self, self.source.horizontalHeader(), self.storage,
+                             self.window_was_maximized if self.isMinimized() else self.isMaximized())
             super().closeEvent(event)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and not self.isMinimized():
+            self.window_was_maximized = self.isMaximized()
 
     def dragEnterEvent(self, event):
         if not self.busy and any(url.isLocalFile() for url in event.mimeData().urls()):
@@ -547,8 +593,8 @@ class MainWindow(QMainWindow):
     def update_marks(self):
         select_all = self.source.horizontalHeader().select_all
         select_all.setCheckState(self.source_model.all_check_state())
-        select_all.setEnabled(bool(self.workspace.protocols) and not self.busy)
-        self.remove_btn.setEnabled(bool(self.source_model.marked_paths) and not self.busy)
+        select_all.setEnabled(bool(self.source_model.rows) and not self.busy)
+        self.remove_btn.setEnabled(bool(self.source_model.visible_marks()) and not self.busy)
 
     def changed_marks(self):
         self.update_marks()
@@ -557,7 +603,7 @@ class MainWindow(QMainWindow):
     def remove_protocols(self):
         if self.busy:
             return
-        removed = self.source_model.marked_paths
+        removed = self.source_model.visible_marks()
         if not removed:
             return
         self.workspace.remove(removed)
@@ -565,43 +611,20 @@ class MainWindow(QMainWindow):
         self.tabs.save()
 
     def render(self, *, clear_notice=True, restore_view=False):
-        horizontal, vertical = self.source.horizontalScrollBar(), self.source.verticalScrollBar()
         if restore_view:
-            chosen_path = self.workspace.selected
-            position = self.workspace.scroll
-            self.source.clearSelection()
-            self.source.setCurrentIndex(QModelIndex())
+            with QSignalBlocker(self.search_input), QSignalBlocker(self.status_filter):
+                self.search_input.setText(self.workspace.query)
+                self.status_filter.setCurrentIndex(self.status_filter.findData(self.workspace.status_filter))
             self.source_model.set_marks(self.workspace.marks)
-        else:
-            chosen = selected(self.source)
-            chosen_path = chosen.path if chosen else None
-            position = horizontal.value(), vertical.value()
-        rows = []
-        for protocol in self.workspace.protocols:
-            records = self.workspace.group[id(protocol)]
-            rows.append((protocol, ("", protocol.number or protocol.path.name, protocol.reader_name,
-                                    protocol.declared or len(records),
-                                    self.state(protocol))))
-        reset = self.source_model.update(rows)
-        if (reset or restore_view) and chosen_path:
-            for row, (protocol, _) in enumerate(rows):
-                if protocol.path == chosen_path:
-                    self.source.selectRow(row)
-                    break
-        if reset or restore_view:
-            horizontal.setValue(position[0])
-            vertical.setValue(position[1])
-        self.update_marks()
+        self.source_model.marked_paths.intersection_update(p.path for p in self.workspace.protocols)
+        self.render_protocol_rows(restore_view=restore_view)
         ready = sum(len(self.workspace.group[id(protocol)]) for protocol in self.workspace.protocols
                     if self.workspace.ready(protocol))
         total = sum(len(protocol.instruments) for protocol in self.workspace.protocols)
-        self.summary.setText(f"Протоколов {len(rows)}  ·  Приборов {total}  ·  Готово {ready}")
-        self.empty.setVisible(not rows)
-        self.source.setVisible(bool(rows))
+        self.summary.setText(f"Протоколов {len(self.workspace.protocols)}  ·  Приборов {total}  ·  Готово {ready}")
         self.add_btn.setEnabled(not self.busy)
-        self.recheck_btn.setEnabled(bool(rows) and not self.busy)
+        self.recheck_btn.setEnabled(bool(self.workspace.protocols) and not self.busy)
         self.settings_btn.setEnabled(not self.busy)
-        self.preview_btn.setEnabled(bool(rows) and not self.busy)
         self.tabs.update_controls()
         refreshable = self.can_refresh_for_export()
         self.export_btn.setEnabled(self.can_export or refreshable)
@@ -615,6 +638,53 @@ class MainWindow(QMainWindow):
         elif clear_notice and not self.busy:
             self.set_notice("")
 
+    def search_changed(self):
+        self.workspace.query = self.search_input.text()
+        self.workspace.status_filter = self.status_filter.currentData()
+        self.render_protocol_rows()
+
+    def render_protocol_rows(self, *, restore_view=False):
+        horizontal, vertical = self.source.horizontalScrollBar(), self.source.verticalScrollBar()
+        if restore_view:
+            chosen_path = self.workspace.selected
+            position = self.workspace.scroll
+            self.source.clearSelection()
+            self.source.setCurrentIndex(QModelIndex())
+        else:
+            chosen = selected(self.source)
+            chosen_path = chosen.path if chosen else None
+            position = horizontal.value(), vertical.value()
+        rows = []
+        query = self.workspace.query.strip().casefold()
+        _, statuses = STATUS_FILTERS[self.workspace.status_filter]
+        for protocol in self.workspace.protocols:
+            if not self.workspace.matches_query(protocol, query):
+                continue
+            state = self.state(protocol)
+            if statuses and state not in statuses:
+                continue
+            records = self.workspace.group[id(protocol)]
+            rows.append((protocol, ("", protocol.number or protocol.path.name, protocol.reader_name,
+                                    protocol.declared or len(records), state)))
+        reset = self.source_model.update(rows)
+        self.empty.setText("Протоколы по заданным условиям не найдены" if self.workspace.protocols else
+                           "Добавьте протоколы Excel или перетащите их сюда.")
+        self.empty.setVisible(not rows)
+        self.source.setVisible(bool(rows))
+        if (reset or restore_view) and chosen_path:
+            for row, (protocol, _) in enumerate(rows):
+                if protocol.path == chosen_path:
+                    self.source.selectRow(row)
+                    break
+            else:
+                self.source.clearSelection()
+                self.source.setCurrentIndex(QModelIndex())
+        if reset or restore_view:
+            horizontal.setValue(position[0])
+            vertical.setValue(position[1])
+        self.update_marks()
+        self.preview_btn.setEnabled(bool(rows) and not self.busy)
+
     def open_row(self, index):
         if index.column() != 0:
             self.open_protocol(self.source_model.rows[index.row()][0])
@@ -626,8 +696,8 @@ class MainWindow(QMainWindow):
             dialog.deleteLater()
 
     def show_results(self):
-        if self.workspace.protocols and not self.busy:
-            self.open_protocol(selected(self.source))
+        if self.source_model.rows and not self.busy:
+            self.open_protocol(selected(self.source) or self.source_model.rows[0][0])
 
     def laboratory_settings(self):
         if laboratory_settings(self, self.storage):

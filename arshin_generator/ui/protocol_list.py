@@ -2,9 +2,17 @@ from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtWidgets import QCheckBox, QHeaderView, QStyle, QStyledItemDelegate, QStyleOptionViewItem
 
 from .common import TableModel
+from ..domain import CHECKING, CORRECTION, ERROR, READY, RECHECK, REVIEW, UNSUPPORTED, UNVERIFIED
 
 ALIGNMENTS = (Qt.AlignmentFlag.AlignHCenter, Qt.AlignmentFlag.AlignLeft, Qt.AlignmentFlag.AlignLeft,
               Qt.AlignmentFlag.AlignHCenter, Qt.AlignmentFlag.AlignHCenter)
+STATUS_FILTERS = {
+    "": ("Все протоколы", ()),
+    "ready": ("Готовые", (READY,)),
+    "errors": ("С ошибками", (CORRECTION, ERROR, UNSUPPORTED, REVIEW)),
+    "recheck": ("Требуют повторной проверки", (RECHECK, CHECKING)),
+    "unverified": ("Не удалось проверить", (UNVERIFIED,)),
+}
 
 
 class ProtocolTableModel(TableModel):
@@ -22,7 +30,6 @@ class ProtocolTableModel(TableModel):
             for index in changed:
                 self.dataChanged.emit(self.index(index, 0), self.index(index, len(self.headers) - 1))
             return False
-        self.marked_paths.intersection_update(protocol.path for protocol, _ in rows)
         super().update(rows)
         return True
 
@@ -66,17 +73,25 @@ class ProtocolTableModel(TableModel):
         return True
 
     def set_all_checked(self, checked):
-        self.marked_paths = {protocol.path for protocol, _ in self.rows} if checked else set()
+        visible = {protocol.path for protocol, _ in self.rows}
+        if checked:
+            self.marked_paths.update(visible)
+        else:
+            self.marked_paths.difference_update(visible)
         if self.rows:
             self.dataChanged.emit(self.index(0, 0), self.index(len(self.rows) - 1, 0),
                                   [Qt.ItemDataRole.CheckStateRole])
         self.marks_changed.emit()
 
     def all_check_state(self):
-        if not self.marked_paths:
+        count = len(self.visible_marks())
+        if not count:
             return Qt.CheckState.Unchecked
-        return (Qt.CheckState.Checked if len(self.marked_paths) == len(self.rows)
+        return (Qt.CheckState.Checked if count == len(self.rows)
                 else Qt.CheckState.PartiallyChecked)
+
+    def visible_marks(self):
+        return {protocol.path for protocol, _ in self.rows if protocol.path in self.marked_paths}
 
 
 class SelectAllCheckBox(QCheckBox):

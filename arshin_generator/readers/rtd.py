@@ -421,7 +421,8 @@ def _instruments(protocol: Protocol, t: list, data: list, points: int) -> None:
         protocol.serial_issue = f"{exc} Проверьте Таблицы!B19, D2:G4 и лист «Данные»."
         if not protocol.instruments and _present(t[19][1]):
             try:
-                protocol.instruments = [Instrument(n, _text(t[19][1]), "Таблицы!B19") for n in serial_list(_text(t[19][1]))]
+                # The original batch text remains in the serial_list field. Each fallback row has only a parsed number.
+                protocol.instruments = [Instrument(n, "", "Таблицы!B19") for n in serial_list(_text(t[19][1]))]
             except ValueError:
                 pass
 

@@ -241,6 +241,8 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(len(self.storage.history()), 1)
 
             self.switch(main, other_tab)
+            main.search_input.setText("Ни одного совпадения")
+            self.assertFalse(main.source_model.rows)
             self.storage.set_setting("pdf_folder", str(self.root))
             with patch("arshin_generator.ui.pdf.create_pdfs", return_value=[PdfResult(invalid.path, "created")]) as pdf:
                 main.pdf.action.click()
