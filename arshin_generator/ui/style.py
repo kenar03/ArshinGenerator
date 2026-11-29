@@ -90,6 +90,7 @@ QHeaderView::section {{
 QHeaderView#protocolHeader::section {{ padding-left: 2px; padding-right: 2px; }}
 QHeaderView#previewHeader::section {{ padding-left: 4px; padding-right: 4px; }}
 QTableCornerButton::section {{ background: {HEADER}; border: 0; }}
+QTabBar {{ background: transparent; }}
 QTabBar::tab {{
     color: {MUTED}; background: {HEADER}; padding: 5px 10px; margin-right: 2px;
     border: 1px solid transparent; border-radius: 2px;

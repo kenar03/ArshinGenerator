@@ -12,10 +12,139 @@ from . import readers
 from .domain import PdfError
 from .pdf_export import ExcelInterrupted, ExcelUnavailable, sheet_path
 
+try:
+    import winreg
+except ImportError:  # Не-Windows окружения и среда тестов без winreg.
+    winreg = None
+
 START_TIMEOUT = 35
 BOOK_TIMEOUT = 120
 CLOSE_TIMEOUT = 5
 PROCESS_TERMINATE_AND_WAIT = 0x00100001
+
+# Характерные коды COM, достаточные для осторожной классификации причин.
+CO_E_CLASSSTRING = -2147221005            # 0x800401F3 — неверная или повреждённая регистрация
+REGDB_E_CLASSNOTREG = -2147221164         # 0x80040154 — класс не зарегистрирован
+CO_E_SERVER_EXEC_FAILURE = -2146959359    # 0x80080005 — сервер не запускается
+RPC_E_CALL_REJECTED = -2147417855         # 0x80010001 — сервер отклонил вызов
+RPC_E_SERVERCALL_RETRYLATER = -2147417846 # 0x8001010A — сервер занят, повторить позже
+RPC_E_SERVERFAULT = -2147417851           # 0x80010105 — сбой сервера
+RPC_E_DISCONNECTED = -2147417848          # 0x80010108
+CO_E_OBJNOTCONNECTED = -2147220995        # 0x800401FD
+RPC_S_SERVER_UNAVAILABLE = -2147023174    # 0x800706BA
+RPC_S_CALL_FAILED = -2147023170           # 0x800706BE
+
+BUSY_HRESULTS = {RPC_E_CALL_REJECTED, RPC_E_SERVERCALL_RETRYLATER, RPC_E_SERVERFAULT}
+LOST_HRESULTS = {RPC_E_DISCONNECTED, CO_E_OBJNOTCONNECTED, RPC_S_SERVER_UNAVAILABLE, RPC_S_CALL_FAILED}
+
+
+def windows_platform():
+    try:
+        import platform
+        return platform.platform()
+    except Exception:
+        return "неизвестна"
+
+
+def excel_registry_info():
+    """Сведения об установленном Excel из реестра — только для журнала, без COM-вызовов."""
+    if winreg is None:
+        return {}
+    views = ((winreg.KEY_READ, "64-разрядный вид"),
+             (winreg.KEY_READ | winreg.KEY_WOW64_32KEY, "32-разрядный вид"))
+    for access, label in views:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, "Excel.Application", 0, access) as key:
+                progid, _ = winreg.QueryValueEx(key, None)
+        except OSError:
+            continue
+        info = {"ProgID": progid, "вид": label}
+        clsid = ""
+        try:
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, rf"{progid}\CLSID", 0, access) as key:
+                clsid, _ = winreg.QueryValueEx(key, None)
+            info["CLSID"] = clsid
+        except OSError:
+            pass
+        if clsid:
+            try:
+                with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, rf"CLSID\{clsid}\LocalServer32", 0, access) as key:
+                    info["LocalServer32"] = winreg.QueryValueEx(key, None)[0]
+            except OSError:
+                pass
+        return info
+    return {}
+
+
+def hresult_of(exc):
+    value = getattr(exc, "hresult", None)
+    if value is None:
+        value = getattr(exc, "winerror", None)
+    return value if isinstance(value, int) else None
+
+
+def log_com_failure(stage, exc):
+    hr = hresult_of(exc)
+    number = hr if hr is not None else "—"
+    hexa = f"0x{hr & 0xFFFFFFFF:08X}" if hr is not None else "—"
+    logging.error("Excel COM: этап=%s, HRESULT=%s (%s), сообщение=%r", stage, number, hexa, str(exc), exc_info=True)
+
+
+def user_message(stage, hr, registered=True):
+    """Короткое пояснение для пользователя; выводы — только при достаточных сведениях."""
+    if stage == "запуск COM":
+        if hr == CO_E_CLASSSTRING:
+            return ("Не удалось запустить Microsoft Excel через COM. Возможна проблема с регистрацией или "
+                    "установкой Excel. Попробуйте восстановить Microsoft Office.")
+        if hr == REGDB_E_CLASSNOTREG:
+            return ("Microsoft Excel не зарегистрирован для автоматизации COM. "
+                    "Восстановите или переустановите Microsoft Office.")
+        if hr == CO_E_SERVER_EXEC_FAILURE:
+            return "Excel найден, но его COM-сервер не запускается. Закройте другие окна Excel и повторите попытку."
+        if hr in BUSY_HRESULTS:
+            return "Excel занят и не запустил отдельный экземпляр для печати. Закройте другие окна Excel и повторите."
+        if not registered:
+            return "Microsoft Excel, вероятно, не установлен. Установите Microsoft Excel и повторите попытку."
+        return "Не удалось запустить Microsoft Excel через COM. Проверьте установку Excel и повторите попытку."
+    if stage == "открытие книги":
+        if hr in BUSY_HRESULTS:
+            return "Excel занят и не открыл книгу. Закройте другие окна Excel и повторите экспорт."
+        return "Excel не открыл книгу. Проверьте права доступа, пароль и целостность файла."
+    if stage == "подготовка листов":
+        if hr in BUSY_HRESULTS:
+            return "Excel занят и не подготовил листы к печати. Закройте другие окна Excel и повторите экспорт."
+        return "Excel не подготовил листы к печати. Проверьте область печати и содержимое книги."
+    if stage == "экспорт PDF":
+        if hr in BUSY_HRESULTS:
+            return "Excel занят и не сохранил PDF. Закройте другие окна Excel и повторите экспорт."
+        return "Excel не сохранил PDF. Проверьте область печати книги и доступ к папке сохранения."
+    if stage == "закрытие книги":
+        return "Excel не закрыл книгу. Сеанс печати будет перезапущен."
+    return "Microsoft Excel не выполнил операцию. Подробности записаны в журнал."
+
+
+def stage_failure(stage, exc):
+    log_com_failure(stage, exc)
+    if hresult_of(exc) in LOST_HRESULTS:
+        raise ExcelInterrupted("Потеряна связь с Excel. Сеанс печати будет перезапущен.") from exc
+    raise PdfError(user_message(stage, hresult_of(exc))) from exc
+
+
+def excel_process_handle(app, win32api, win32process, existing):
+    """Проверить, что COM создал новый отдельный процесс Excel, и вернуть его дескриптор."""
+    _, pid = win32process.GetWindowThreadProcessId(app.Hwnd)
+    if not pid or pid in existing:
+        raise ExcelUnavailable("Excel не создал отдельный экземпляр для печати.")
+    handle = win32api.OpenProcess(PROCESS_TERMINATE_AND_WAIT | 0x410, False, pid)
+    try:
+        executable = Path(win32process.GetModuleFileNameEx(handle, 0)).name.casefold()
+    except Exception:
+        handle.Close()
+        raise
+    if executable != "excel.exe":
+        handle.Close()
+        raise ExcelUnavailable("Не удалось подтвердить отдельный экземпляр Excel.")
+    return handle, pid
 
 
 def render_workbook(app, adapter, source, output, missing):
@@ -24,22 +153,34 @@ def render_workbook(app, adapter, source, output, missing):
         book = app.Workbooks.Open(str(source), 0, True, missing, "", "", True, missing, missing,
                                   True, False, missing, False, False, 0)
     except Exception as exc:
-        raise PdfError("Excel не открыл книгу. Проверьте права доступа, пароль и целостность файла.") from exc
+        stage_failure("открытие книги", exc)
     try:
         if not book.ReadOnly or os.path.normcase(os.path.abspath(book.FullName)) != os.path.normcase(str(source)):
             raise PdfError("Excel не открыл исходную книгу в режиме чтения. Используйте сохранённый протокол.")
-        app.CalculateFull()
-        sheets = adapter(book, source)
+        try:
+            app.CalculateFull()
+            sheets = adapter(book, source)
+        except PdfError:
+            raise
+        except Exception as exc:
+            stage_failure("подготовка листов", exc)
         if not sheets:
             raise PdfError("Модуль протокола не указал листы для печати.")
         parts = []
         for index, name in enumerate(sheets):
-            sheet = book.Worksheets(name)
-            part = output if len(sheets) == 1 else sheet_path(output, index)
-            # Type=PDF, Quality=standard, respect the print area and keep each document closed.
-            sheet.ExportAsFixedFormat(0, str(part), 0, True, False, missing, missing, False)
+            try:
+                sheet = book.Worksheets(name)
+            except Exception as exc:
+                stage_failure("подготовка листов", exc)
+            try:
+                part = output if len(sheets) == 1 else sheet_path(output, index)
+                # Type=PDF, Quality=standard, respect the print area and keep each document closed.
+                sheet.ExportAsFixedFormat(0, str(part), 0, True, False, missing, missing, False)
+            except Exception as exc:
+                stage_failure("экспорт PDF", exc)
+            finally:
+                sheet = None
             parts.append(part)
-            sheet = None
         if len(parts) > 1:
             with PdfWriter() as writer:
                 for part in parts:
@@ -49,7 +190,8 @@ def render_workbook(app, adapter, source, output, missing):
         try:
             book.Close(False)
         except Exception as exc:
-            raise ExcelInterrupted("Excel не закрыл книгу. Сеанс печати будет перезапущен.") from exc
+            log_com_failure("закрытие книги", exc)
+            raise ExcelInterrupted(user_message("закрытие книги", hresult_of(exc))) from exc
         finally:
             book = None
 
@@ -63,16 +205,17 @@ def _worker(connection):
     app = owner = None
     pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
     try:
+        registry = excel_registry_info()
+        registered = bool(registry.get("ProgID"))
+        logging.info("Среда печати: Windows %s; сведения реестра об Excel: %s",
+                     windows_platform(), registry or "не найдены")
         existing = set(win32process.EnumProcesses())
-        app = win32com.client.DispatchEx("Excel.Application")
-        _, pid = win32process.GetWindowThreadProcessId(app.Hwnd)
-        if not pid or pid in existing:
-            raise ExcelUnavailable("Excel не создал отдельный экземпляр для печати.")
-        handle = win32api.OpenProcess(PROCESS_TERMINATE_AND_WAIT | 0x410, False, pid)
-        if Path(win32process.GetModuleFileNameEx(handle, 0)).name.casefold() != "excel.exe":
-            handle.Close()
-            raise ExcelUnavailable("Не удалось подтвердить отдельный экземпляр Excel.")
-        owner = handle
+        try:
+            app = win32com.client.DispatchEx("Excel.Application")
+        except Exception as exc:
+            log_com_failure("запуск COM", exc)
+            raise ExcelUnavailable(user_message("запуск COM", hresult_of(exc), registered)) from exc
+        owner, pid = excel_process_handle(app, win32api, win32process, existing)
         connection.send(("owner", pid))
         app.Visible = False
         app.DisplayAlerts = False

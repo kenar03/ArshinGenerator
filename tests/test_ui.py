@@ -1398,32 +1398,27 @@ class InterfaceTests(unittest.TestCase):
             self.assertNotIn("Модель и модификация", texts)
             preview.close()
 
-    def test_existing_history_status_action_keeps_documentary_confirmation(self):
+    def test_history_has_no_manual_status_controls_and_keeps_saved_data(self):
         with TemporaryDirectory() as directory:
             path = Path(directory)
             main = self.window(path)
             main.storage.record_export("batch", path, ["test.xml"], SCHEMA_HASH, "Тест", [], "Тест", [])
+            main.storage.change_status("batch", "Загружен", "Заявка 123", "Сотрудник")
             history = HistoryDialog(main, main.storage, main.schema)
             loop = QEventLoop()
             history.task.finished.connect(loop.quit)
             QTimer.singleShot(5000, loop.quit)
             loop.exec()
             self.assertIsNone(history.task)
-            confirm = next(widget for widget in history.findChildren(QPushButton)
-                           if widget.text() == "Подтвердить статус в кабинете")
-
-            def submit(form):
-                form.editor.controls["status"].setCurrentText("Загружен")
-                with self.assertRaises(ValueError):
-                    form.validate(form.values())
-                form.editor.controls["evidence"].setText("Заявка 123")
-                form.editor.controls["confirmer"].setText("Сотрудник")
-                form.validate(form.values())
-                return QDialog.DialogCode.Accepted
-
-            with patch.object(Form, "exec", new=submit):
-                confirm.click()
+            # Управление статусами удалено из интерфейса, данные базы сохранены.
+            buttons = [widget.text() for widget in history.findChildren(QPushButton)]
+            self.assertNotIn("Подтвердить статус в кабинете", buttons)
+            self.assertNotIn("Статус", history.model.headers)
             self.assertEqual(main.storage.history()[0]["status"], "Загружен")
+            with main.storage.session() as db:
+                events = [row["event"] for row in db.execute("select event from audit order by id")]
+            self.assertIn("Статус пакета подтверждён вручную", events)
+            self.assertIn("XML сформирован", events)
             history.done(QDialog.DialogCode.Accepted)
 
     def test_import_audit_failure_keeps_queue_and_database_consistent(self):

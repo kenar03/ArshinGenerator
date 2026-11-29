@@ -8,7 +8,10 @@ from unittest.mock import Mock, patch
 from pypdf import PdfWriter
 
 from arshin_generator.domain import PdfError
-from arshin_generator.excel_pdf import ExcelSession, render_workbook
+from arshin_generator.excel_pdf import (CO_E_CLASSSTRING, CO_E_SERVER_EXEC_FAILURE, ExcelSession,
+                                        PROCESS_TERMINATE_AND_WAIT, RPC_E_CALL_REJECTED, RPC_E_DISCONNECTED,
+                                        excel_process_handle, excel_registry_info, hresult_of, render_workbook,
+                                        user_message, windows_platform)
 from arshin_generator.pdf_export import ExcelInterrupted, ExcelUnavailable, create_pdfs, plan_pdf, verify_pdf
 from arshin_generator.readers.rtd_print import prepare_pdf
 from tests.test_workflow import fixture
@@ -137,7 +140,7 @@ class ComContractTests(unittest.TestCase):
 
         book.Close.reset_mock()
         report.ExportAsFixedFormat.side_effect = RuntimeError("write")
-        with self.assertRaisesRegex(RuntimeError, "write"):
+        with self.assertRaisesRegex(PdfError, "не сохранил PDF"):
             render_workbook(app, adapter, source, output, sentinel)
         book.Close.assert_called_once_with(False)
 
@@ -153,6 +156,126 @@ class ComContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ExcelInterrupted, "не ответил"):
             session.render("rtd-v1", Path("input.xlsm"), Path("output.pdf"))
         session.close.assert_called_once_with(force=True)
+
+
+class ComError(Exception):
+    """Подставная COM-ошибка с полем hresult, как у pywintypes.com_error."""
+
+    def __init__(self, hr, message="com"):
+        super().__init__(message)
+        self.hresult = hr
+
+
+class ComDiagnosticsTests(unittest.TestCase):
+    def test_user_messages_distinguish_stages_and_characteristic_codes(self):
+        self.assertIn("регистрацией или установкой", user_message("запуск COM", CO_E_CLASSSTRING))
+        self.assertIn("не зарегистрирован", user_message("запуск COM", -2147221164))
+        self.assertIn("не запускается", user_message("запуск COM", CO_E_SERVER_EXEC_FAILURE))
+        self.assertIn("вероятно, не установлен", user_message("запуск COM", None, registered=False))
+        self.assertIn("занят и не запустил", user_message("запуск COM", RPC_E_CALL_REJECTED, registered=True))
+        self.assertIn("не открыл книгу", user_message("открытие книги", None))
+        self.assertIn("занят и не открыл книгу", user_message("открытие книги", -2147417846))
+        self.assertIn("не подготовил листы", user_message("подготовка листов", None))
+        self.assertIn("не сохранил PDF", user_message("экспорт PDF", None))
+        self.assertIn("занят и не сохранил PDF", user_message("экспорт PDF", RPC_E_CALL_REJECTED))
+        self.assertIn("перезапущен", user_message("закрытие книги", None))
+
+    def test_hresult_reads_com_error_and_windows_error(self):
+        self.assertEqual(hresult_of(ComError(-2147221005)), -2147221005)
+        self.assertEqual(hresult_of(ComError(0)), 0)
+        self.assertIsNone(hresult_of(ValueError("просто ошибка")))
+
+    def test_render_workbook_reports_stage_specific_errors_and_logs_details(self):
+        app, book, report = Mock(), Mock(), Mock()
+        source = Path("protocol.xlsm").absolute()
+        output = source.with_suffix(".pdf")
+        book.ReadOnly = True
+        book.FullName = str(source)
+        book.Worksheets.return_value = report
+        app.Workbooks.Open.return_value = book
+        adapter = Mock(return_value=("Отчёт",))
+        sentinel = object()
+
+        # Ошибка открытия книги с характерным кодом «занято».
+        app.Workbooks.Open.side_effect = ComError(-2147417846)
+        with self.assertRaisesRegex(PdfError, "занят и не открыл книгу"):
+            render_workbook(app, adapter, source, output, sentinel)
+
+        # Ошибка подготовки листов из адаптера обработчика.
+        app.Workbooks.Open.side_effect = None
+        adapter.side_effect = ComError(0)
+        with self.assertRaisesRegex(PdfError, "не подготовил листы"):
+            render_workbook(app, adapter, source, output, sentinel)
+        adapter.side_effect = None
+
+        # Ошибка экспорта PDF.
+        report.ExportAsFixedFormat.side_effect = ComError(0x800A03EC)
+        with self.assertRaisesRegex(PdfError, "не сохранил PDF"):
+            render_workbook(app, adapter, source, output, sentinel)
+
+        # Потеря связи с Excel перезапускает сеанс.
+        report.ExportAsFixedFormat.side_effect = ComError(RPC_E_DISCONNECTED)
+        with self.assertRaisesRegex(ExcelInterrupted, "перезапущен"):
+            with self.assertLogs(level="ERROR") as journal:
+                render_workbook(app, adapter, source, output, sentinel)
+        self.assertTrue(any("этап=экспорт PDF" in line and "HRESULT=-2147417848" in line and "0x80010108" in line
+                            for line in journal.output), journal.output)
+
+    def test_registry_info_reports_excel_without_com_calls(self):
+        fake_key = Mock()
+        with patch("arshin_generator.excel_pdf.winreg") as winreg:
+            winreg.HKEY_CLASSES_ROOT = "HKCR"
+            winreg.KEY_READ = 1
+            winreg.KEY_WOW64_32KEY = 2
+            winreg.OpenKey.return_value.__enter__.return_value = fake_key
+            winreg.QueryValueEx.side_effect = [("Excel.Application.16", None), ("{CLSID}", None),
+                                               (r"C:\Program Files\Microsoft Office\EXCEL.EXE", None)]
+            info = excel_registry_info()
+        self.assertEqual(info["ProgID"], "Excel.Application.16")
+        self.assertEqual(info["CLSID"], "{CLSID}")
+        self.assertIn("EXCEL.EXE", info["LocalServer32"])
+
+        with patch("arshin_generator.excel_pdf.winreg") as winreg:
+            winreg.HKEY_CLASSES_ROOT = "HKCR"
+            winreg.KEY_READ = 1
+            winreg.KEY_WOW64_32KEY = 2
+            winreg.OpenKey.side_effect = OSError()
+            self.assertEqual(excel_registry_info(), {})
+
+    def test_windows_platform_is_a_description(self):
+        self.assertIsInstance(windows_platform(), str)
+        self.assertTrue(windows_platform())
+
+    def test_excel_process_verification_rejects_user_instances(self):
+        app, api, process = Mock(), Mock(), Mock()
+        app.Hwnd = 123
+        process.GetWindowThreadProcessId.return_value = (1, 999)
+        process.GetModuleFileNameEx.return_value = r"C:\Program Files\Microsoft Office\EXCEL.EXE"
+        handle = Mock()
+        api.OpenProcess.return_value = handle
+
+        # Свежий отдельный процесс принимается и возвращается его дескриптор.
+        owner, pid = excel_process_handle(app, api, process, existing={111})
+        self.assertEqual(pid, 999)
+        self.assertIs(owner, handle)
+        api.OpenProcess.assert_called_once_with(PROCESS_TERMINATE_AND_WAIT | 0x410, False, 999)
+
+        # Уже запущенный пользовательский процесс Excel отклоняется.
+        with self.assertRaisesRegex(ExcelUnavailable, "отдельный экземпляр"):
+            excel_process_handle(app, api, process, existing={999})
+
+        # Процесс без идентификатора отклоняется.
+        process.GetWindowThreadProcessId.return_value = (1, 0)
+        with self.assertRaisesRegex(ExcelUnavailable, "отдельный экземпляр"):
+            excel_process_handle(app, api, process, existing=set())
+
+        # Другой исполняемый файл отклоняется, дескриптор закрывается.
+        process.GetWindowThreadProcessId.return_value = (1, 999)
+        process.GetModuleFileNameEx.return_value = r"C:\Windows\System32\notepad.exe"
+        handle.reset_mock()
+        with self.assertRaisesRegex(ExcelUnavailable, "подтвердить отдельный"):
+            excel_process_handle(app, api, process, existing=set())
+        handle.Close.assert_called_once()
 
 
 class PrintAdapterTests(unittest.TestCase):

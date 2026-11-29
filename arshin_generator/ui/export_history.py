@@ -13,9 +13,9 @@ from PySide6.QtWidgets import (
 from .. import readers
 from ..domain import OUTCOMES
 from ..registry import CATEGORIES, iso_date
-from ..storage import EXPORT_MODES, PORTAL_STATES, decode
+from ..storage import EXPORT_MODES, decode
 from ..validation import LABELS
-from .common import Form, apply_dialog_icon, button, display, export_time, fit_window, label, message, selected, table
+from .common import apply_dialog_icon, button, display, export_time, fit_window, label, message, selected, table
 from .file_tasks import FileTask
 
 PAGE_SIZE = 100
@@ -84,9 +84,8 @@ class HistoryDialog(QDialog):
         filters = QHBoxLayout()
         self.period_filter = combo("Период", (("", "Весь период"), ("today", "Сегодня"), ("week", "Последние 7 дней"),
                                               ("month", "Текущий месяц"), ("range", "Указать даты")))
-        self.status_filter = combo("Статус пакета", (("", "Все статусы"), *((s, s) for s in PORTAL_STATES)))
         self.mode_filter = combo("Режим выгрузки", ((None, "Все режимы"), *EXPORT_MODES.items(), ("", UNKNOWN_MODE)))
-        for widget in (self.period_filter, self.status_filter, self.mode_filter):
+        for widget in (self.period_filter, self.mode_filter):
             filters.addWidget(widget)
             widget.currentIndexChanged.connect(self.filters_changed)
         filters.addStretch()
@@ -111,8 +110,8 @@ class HistoryDialog(QDialog):
         layout.addWidget(self.date_range)
 
         self.table, self.model = table(
-            ("Дата и время", "Протоколов", "Приборов", "XML", "Режим", "Статус", "Папка сохранения"),
-            (147, 91, 79, 51, 128, 162),
+            ("Дата и время", "Протоколов", "Приборов", "XML", "Режим", "Папка сохранения"),
+            (147, 91, 79, 51, 128),
         )
         layout.addWidget(self.table, 1)
         navigation = QHBoxLayout()
@@ -123,14 +122,12 @@ class HistoryDialog(QDialog):
         navigation.addWidget(self.previous_btn)
         navigation.addWidget(self.next_btn)
         layout.addLayout(navigation)
-        layout.addWidget(label("Статусы загрузки и публикации подтверждаются вручную по сведениям из личного кабинета."))
 
         row = QHBoxLayout()
         self.details_btn = button("Подробности", self.details, primary=True)
         self.xml_btn = button("Открыть XML", self.open)
         self.folder_btn = button("Открыть папку", self.open_folder)
-        self.status_btn = button("Подтвердить статус в кабинете", self.status)
-        for widget in (self.details_btn, self.xml_btn, self.folder_btn, self.status_btn):
+        for widget in (self.details_btn, self.xml_btn, self.folder_btn):
             row.addWidget(widget)
         row.addStretch()
         row.addWidget(button("Резервная копия базы", self.backup))
@@ -150,7 +147,7 @@ class HistoryDialog(QDialog):
         self.timer.start()
 
     def reset_filters(self):
-        for widget in (self.search, self.period_filter, self.status_filter, self.mode_filter):
+        for widget in (self.search, self.period_filter, self.mode_filter):
             with QSignalBlocker(widget):
                 if widget is self.search:
                     self.search.clear()
@@ -188,8 +185,7 @@ class HistoryDialog(QDialog):
             return
         self.page_notice.setText("Читаем историю…")
         options = dict(query=self.search.text(), first_day=first, end_day=last + timedelta(days=1) if last else None,
-                       status=self.status_filter.currentData(), mode=self.mode_filter.currentData(), offset=self.offset,
-                       limit=PAGE_SIZE)
+                       mode=self.mode_filter.currentData(), offset=self.offset, limit=PAGE_SIZE)
         task = self.task = FileTask(lambda cancelled: self.storage.export_page(**options, cancelled=cancelled), self)
         task.generation = self.generation
         task.finished.connect(self.page_loaded)
@@ -223,15 +219,15 @@ class HistoryDialog(QDialog):
             self.table.selectRow(0)
             self.page_notice.setText(f"Пакеты {self.offset + 1}–{self.offset + len(rows)}")
         else:
-            self.page_notice.setText("Подходящих выгрузок нет." if self.search.text().strip() or
-                                     any(w.currentIndex() for w in (self.period_filter, self.status_filter, self.mode_filter))
-                                     else "В этой базе пока нет выгрузок.")
+            if self.search.text().strip() or any(w.currentIndex() for w in (self.period_filter, self.mode_filter)):
+                self.page_notice.setText("По заданным условиям ничего не найдено. Измените поиск или фильтры.")
+            else:
+                self.page_notice.setText("История пуста. После формирования XML здесь появятся записи о выгрузках.")
         self.update_actions()
 
     def update_actions(self, *_):
         row = selected(self.table)
         self.details_btn.setEnabled(row is not None)
-        self.status_btn.setEnabled(row is not None)
         self.folder_btn.setEnabled(bool(row and folder_path(row)))
         self.xml_btn.setEnabled(bool(row and folder_path(row) and xml_names(row["files"])))
 
@@ -279,31 +275,6 @@ class HistoryDialog(QDialog):
                 pass
             message(self, "Открыть папку", "Папка сохранения отсутствует или недоступна.", error=True)
 
-    def status(self):
-        row = selected(self.table)
-        if not row:
-            return
-        form = Form(self, "Статус пакета", "Укажите фактический статус из личного кабинета.",
-                    size=(540, 300), save="Подтвердить")
-        form.field("status", "Статус", value=row["status"], choices=[(state, state) for state in PORTAL_STATES])
-        form.field("evidence", "Ссылка или номер заявки")
-        form.field("confirmer", "Сотрудник", value=self.storage.setting("confirmer"))
-
-        def validate(values):
-            if not values["evidence"] or not values["confirmer"]:
-                raise ValueError("Укажите подтверждение из личного кабинета и имя сотрудника.")
-
-        form.validate = validate
-        if form.exec():
-            values = form.values()
-            try:
-                self.storage.change_status(row["id"], values["status"], values["evidence"], values["confirmer"])
-            except (ValueError, sqlite3.Error) as exc:
-                message(self, "Статус пакета", str(exc), error=True)
-            else:
-                self.refresh()
-        form.deleteLater()
-
     def backup(self):
         path, _ = QFileDialog.getSaveFileName(self, "Сохранить резервную копию", "arshin-backup.sqlite3",
                                               "Резервная копия SQLite (*.sqlite3)")
@@ -320,7 +291,7 @@ def package_text(row, instruments):
     files = xml_names(row["files"])
     lines = [
         f"Сформирован {export_time(row['created'])}", f"Пакет {row['id']}",
-        EXPORT_MODES.get(row["export_mode"], UNKNOWN_MODE), f"Статус: {display(row['status'])}",
+        EXPORT_MODES.get(row["export_mode"], UNKNOWN_MODE),
         f"Папка сохранения: {display(row['directory'])}", "",
         f"Протоколов: {display(row['protocols'])} · Приборов: {display(row['instruments'])}", "",
         "Сформированные XML", *(files or ["Сведения о файлах отсутствуют."]), "", "Включённые протоколы",

@@ -52,8 +52,8 @@ def confirm_repeat_export(parent, matches):
     details.setAccessibleName("Протоколы с ранее выгруженными результатами")
     details.setPlainText("\n\n".join(lines))
     layout.addWidget(details, 1)
-    layout.addWidget(label("Эти результаты уже включались в XML в этой программе. "
-                           "Статус публикации можно уточнить в личном кабинете «АРШИНА»."))
+    layout.addWidget(label("Найденные приборы ранее включались в XML, сформированные в этой программе. "
+                           "Сведениями об их фактической публикации в «АРШИНЕ» программа не располагает."))
     return confirm(dialog, layout, "Продолжить выгрузку", size=(650, 405))
 
 

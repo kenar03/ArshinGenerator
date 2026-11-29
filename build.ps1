@@ -47,7 +47,24 @@ try {
     [IO.File]::WriteAllText((Join-Path $portable 'Инструкция.txt'), $guide, [Text.UTF8Encoding]::new($true))
     & $Python packaging/collect_licenses.py $portable
     if ($LASTEXITCODE -ne 0) { throw 'Could not collect third-party notices.' }
-    Compress-Archive -LiteralPath $portable -DestinationPath (Join-Path $out 'SI-Export-Portable-x64.zip') -Force
+    $portableZip = Join-Path $out 'SI-Export-Portable-x64.zip'
+    # Упаковка может упереться во временную блокировку файлов свежей сборки
+    # антивирусом, индексатором или запущенной копией программы.
+    $attempts = 3
+    for ($attempt = 1; $attempt -le $attempts; $attempt++) {
+        try {
+            Compress-Archive -LiteralPath $portable -DestinationPath $portableZip -Force
+            break
+        } catch {
+            if ($attempt -eq $attempts) {
+                throw "Could not pack the portable archive after $attempts attempts: $($_.Exception.Message) " +
+                    'A build file is used by another process. Close running copies of SI-Export and programs ' +
+                    'that scan the build folder, then run the build again.'
+            }
+            Write-Warning "Portable archive packing failed (attempt $attempt/$attempts), retrying in 3 seconds: $($_.Exception.Message)"
+            Start-Sleep -Seconds 3
+        }
+    }
 
     if (-not $PortableOnly) {
         if (-not $IsccPath) {

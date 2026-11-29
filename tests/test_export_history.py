@@ -20,7 +20,7 @@ from unittest.mock import Mock, patch
 from PySide6.QtCore import QDate, QEventLoop, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication, QDialog, QPushButton
 
 from arshin_generator import readers
 from arshin_generator.arshin import Schema, record_digest
@@ -124,6 +124,7 @@ class StorageHistoryTests(unittest.TestCase):
         self.assertEqual(storage.export_details("old-all")["export_mode"], "")
         self.assertEqual(storage.export_details("old-part")["export_mode"], "ready_only")
         self.assertEqual(storage.export_details("old-all")["file_hashes"], "{}")
+        self.assertEqual(storage.export_details("old-all")["status"], "Сформирован")
         self.assertEqual(storage.export_instruments("old-all")[0]["serial"], "001B6")
         # Новая запись после миграции работает и сохраняет режим.
         storage.record_export("new", self.root, ["new.xml"], "schema-hash", RULES, [], "Тест",
@@ -403,7 +404,7 @@ class HistoryDialogTests(unittest.TestCase):
     def test_search_filters_details_and_pagination(self):
         days = (date(2026, 1, 1), date(2026, 1, 5), date(2026, 1, 9), date(2026, 1, 10), date(2026, 1, 12))
         seeds = [
-            ("a", "001B6", days[0], "Сформирован", "all"),
+            ("a", "001B6", days[0], "Загружен", "all"),
             ("b", "002B6", days[1], "Загружен", "ready_only"),
             ("c", "003B6", days[2], "Опубликован", "all"),
             ("d", "004B6", days[3], "Сформирован", "ready_only"),
@@ -415,6 +416,11 @@ class HistoryDialogTests(unittest.TestCase):
         with patch.object(export_history, "PAGE_SIZE", 2):
             dialog = self.dialog()
             self.wait_history(dialog)
+            # Ручное управление статусами удалено: колонки и фильтра «Статус» нет.
+            self.assertEqual(dialog.model.headers,
+                             ("Дата и время", "Протоколов", "Приборов", "XML", "Режим", "Папка сохранения"))
+            self.assertFalse(hasattr(dialog, "status_filter"))
+            self.assertFalse(hasattr(dialog, "status_btn"))
             self.assertEqual([row[0]["id"] for row in dialog.model.rows], ["e", "d"])
             self.assertEqual(dialog.page_notice.text(), "Пакеты 1–2")
             self.assertTrue(dialog.next_btn.isEnabled())
@@ -436,13 +442,6 @@ class HistoryDialogTests(unittest.TestCase):
             dialog.search.setText("")
             self.wait_history(dialog)
 
-            dialog.status_filter.setCurrentIndex(dialog.status_filter.findData("Загружен"))
-            self.wait_history(dialog)
-            self.assertEqual([row[0]["id"] for row in dialog.model.rows], ["b"])
-            dialog.reset_filters()
-            self.wait_history(dialog)
-            self.assertEqual([row[0]["id"] for row in dialog.model.rows], ["e", "d"])
-
             dialog.mode_filter.setCurrentIndex(dialog.mode_filter.findData("ready_only"))
             self.wait_history(dialog)
             self.assertEqual([row[0]["id"] for row in dialog.model.rows], ["d", "b"])
@@ -460,6 +459,18 @@ class HistoryDialogTests(unittest.TestCase):
             self.assertEqual([row[0]["id"] for row in dialog.model.rows], ["d", "c"])
             dialog.period_filter.setCurrentIndex(dialog.period_filter.findData("today"))
             self.assertTrue(dialog.date_range.isHidden())
+
+            # Отдельное сообщение для пустого результата фильтров и для пустой истории.
+            dialog.search.setText("нет такого прибора")
+            self.wait_history(dialog)
+            self.assertEqual(dialog.page_notice.text(), "По заданным условиям ничего не найдено. Измените поиск или фильтры.")
+
+    def test_empty_history_uses_dedicated_message(self):
+        dialog = self.dialog()
+        self.wait_history(dialog)
+        self.assertEqual(dialog.model.rows, [])
+        self.assertEqual(dialog.page_notice.text(),
+                         "История пуста. После формирования XML здесь появятся записи о выгрузках.")
 
     def test_details_show_included_excluded_and_instrument_snapshot(self):
         folder = self.root / "экспорт"
@@ -517,9 +528,11 @@ class HistoryDialogTests(unittest.TestCase):
         self.assertTrue(dialog.folder_btn.isEnabled())
         self.assertTrue(dialog.xml_btn.isEnabled())
         self.assertTrue(dialog.details_btn.isEnabled())
-        self.assertTrue(dialog.status_btn.isEnabled())
+        labels = [button.text() for button in dialog.findChildren(QPushButton)]
+        self.assertNotIn("Подтвердить статус в кабинете", labels)
         details = ExportDetailsDialog(dialog, self.storage, dialog.model.rows[0][0])
         self.assertIn("Папка сохранения: " + str(missing), details.package.toPlainText())
+        self.assertNotIn("Статус:", details.package.toPlainText())
         details.done(QDialog.DialogCode.Accepted)
         with patch("arshin_generator.ui.export_history.message") as prompt:
             dialog.folder_btn.click()
@@ -736,6 +749,31 @@ class RepeatExportTests(unittest.TestCase):
             self.assertNotEqual(main.source_model.rows[0][1][-1], READY)
             self.assertEqual(server.calls, before)
             self.assertFalse(second.exists())
+
+    def test_source_change_during_repeat_warning_aborts_safely(self):
+        with registry_http() as server:
+            main = self.window(server.opener)
+            protocol = self.book("ТЕСТ-1", "001B6")
+            self.open_files(main, protocol.path)
+            first = self.root / "first.xml"
+            with patch.object(main, "choose_xml_path", return_value=first):
+                main.export_btn.click()
+                self.wait(main)
+            second = self.root / "second.xml"
+
+            def change_and_confirm(_, _matches):
+                with protocol.path.open("ab") as stream:
+                    stream.write(b"modified")
+                return True
+
+            with patch.object(main, "choose_xml_path", return_value=second), \
+                    patch("arshin_generator.ui.main.confirm_repeat_export", side_effect=change_and_confirm):
+                main.export_btn.click()
+                self.wait(main)
+            self.assertFalse(second.exists())
+            self.assertEqual(len(main.storage.history()), 1)
+            self.assertIn(protocol.path, main.workspace.file_issues)
+            self.assertIn("XML не сформирован", main.notice.text())
 
     def test_history_survives_restart_and_warns_again(self):
         with registry_http() as server:

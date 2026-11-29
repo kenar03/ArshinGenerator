@@ -21,6 +21,8 @@ class WorkspaceTabs:
         self.layout.setSpacing(4)
         self.bar = QTabBar()
         self.bar.setExpanding(False)
+        self.bar.setUsesScrollButtons(False)
+        self.bar.setDrawBase(False)
         self.bar.setElideMode(Qt.TextElideMode.ElideRight)
         self.bar.setMovable(True)
         self.bar.setTabsClosable(True)

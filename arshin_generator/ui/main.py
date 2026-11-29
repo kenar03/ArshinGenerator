@@ -181,6 +181,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(header)
 
         layout.addLayout(self.tabs.layout)
+        layout.addSpacing(2)  # Вместе с общим интервалом отделяет вкладки от панели кнопок примерно на 12 px.
 
         self.action_bar = QHBoxLayout()
         self.file_actions = QHBoxLayout()

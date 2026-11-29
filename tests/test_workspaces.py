@@ -97,6 +97,37 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn(main.workspace.id, (first.id, second.id))
         self.assertTrue(book.path.is_file())
 
+    def test_tabs_reserve_no_extra_width_and_are_separated_from_actions(self):
+        main = self.window()
+        main.resize(1000, 620)
+        main.show()
+        self.app.processEvents()
+        bar = main.tabs.bar
+        # Панель вкладок не резервирует пустое место правее вкладок.
+        self.assertFalse(bar.usesScrollButtons())
+        self.assertFalse(bar.drawBase())
+        self.assertLessEqual(abs(bar.width() - bar.sizeHint().width()), 2)
+        # Вкладки отделены от панели кнопок вертикальным отступом 10–12 px.
+        gap = main.add_btn.geometry().top() - bar.geometry().bottom()
+        self.assertGreaterEqual(gap, 10)
+        self.assertLessEqual(gap, 14)
+        # Несколько вкладок не растягивают панель за размер вкладок.
+        for _ in range(3):
+            main.tabs.new_tab()
+        self.app.processEvents()
+        self.assertEqual(bar.count(), 4)
+        self.assertLessEqual(bar.width(), bar.sizeHint().width() + 2)
+
+    def test_many_tabs_fit_narrow_window_without_overflow(self):
+        main = self.window()
+        for _ in range(12):
+            main.tabs.new_tab()
+        main.resize(680, 440)
+        main.show()
+        self.app.processEvents()
+        self.assertLessEqual(main.tabs.bar.width(), main.width() - 32)
+        self.assertLessEqual(main.tabs.plus.geometry().right(), main.width() - 16)
+
     def test_same_file_has_independent_view_state_and_dialog_keeps_its_workspace(self):
         with registry_http() as server:
             main = self.window(server.opener)
