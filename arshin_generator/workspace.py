@@ -15,6 +15,19 @@ SESSION_VERSION = 1
 RESTORED_PROTOCOL_HINT = "Данные ещё не прочитаны в этом сеансе. Нажмите «Перепроверить»."
 
 
+def registry_requirements(protocols):
+    requests, numbers = {}, set()
+    for protocol in protocols:
+        number, when = registry_inputs(protocol)
+        if number:
+            numbers.add(number)
+        if when:
+            day = when.isoformat()
+            requests.update((lookup_key(item, day), (item, when)) for item in protocol.equipment
+                            if has_registry_identity(item))
+    return requests, numbers
+
+
 @dataclass
 class Workspace:
     title: str
@@ -49,16 +62,7 @@ class Workspace:
         self.source_issues = {id(p): ((RESTORED_PROTOCOL_HINT,) if p.restore_pending else
                                      empty_protocol_issues(p, laboratory, confirmations))
                               for p in self.protocols if not self.local_group[id(p)]}
-        self.requests = {}
-        self.type_numbers = set()
-        for protocol in self.protocols:
-            number, when = registry_inputs(protocol)
-            if number:
-                self.type_numbers.add(number)
-            if when:
-                day = when.isoformat()
-                self.requests.update((lookup_key(item, day), (item, when)) for item in protocol.equipment
-                                     if has_registry_identity(item))
+        self.requests, self.type_numbers = registry_requirements(self.protocols)
 
     def assess(self, entries):
         self.registry_assessments = {}
@@ -81,7 +85,8 @@ class Workspace:
             fields = (protocol.fields.get(name) for name in ("type_number", "modification"))
             values = (protocol.number, protocol.path.name, protocol.reader_name,
                       *(datum.value for datum in fields if datum and datum.value is not None),
-                      *(instrument.raw or instrument.serial for instrument in protocol.instruments))
+                      *(number for instrument in protocol.instruments
+                        for number in dict.fromkeys((instrument.raw, instrument.serial)) if number))
             # Keep a reference to the indexed object so its identity cannot be reused after a reread.
             self.search_index[key] = (protocol, "\0".join(str(value).casefold() for value in values))
         return query in self.search_index[key][1]

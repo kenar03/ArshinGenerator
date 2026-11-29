@@ -1,3 +1,4 @@
+from dataclasses import asdict
 from datetime import date
 from getpass import getuser
 import logging
@@ -16,6 +17,7 @@ from PySide6.QtWidgets import (
 from .. import APP_NAME
 from ..arshin import automatic_paths, export, format_packets, split_paths
 from ..domain import CHECKING, CORRECTION, READY, RECHECK, UNVERIFIED
+from ..export_plan import ExportPlan
 from ..readers import EXTENSIONS, read_protocol
 from ..registry import resolve_many
 from ..source_files import (CHANGED, SOURCE_MESSAGES, StaleSources, absolute_path, check_content, check_stamps,
@@ -23,6 +25,7 @@ from ..source_files import (CHANGED, SOURCE_MESSAGES, StaleSources, absolute_pat
 from ..verification import RegistrySession
 from .common import apply_dialog_icon, button, fit_window, label, message, selected, table
 from .file_tasks import FileTask
+from .export_confirmation import confirm_export_plan
 from .protocol_list import STATUS_FILTERS, ProtocolCheckDelegate, ProtocolHeader, ProtocolTableModel
 from .protocols import ProtocolDialog
 from .pdf import PdfControls
@@ -199,7 +202,15 @@ class MainWindow(QMainWindow):
         self.file_actions.addWidget(self.recheck_btn)
         self.file_actions.addStretch()
         self.preview_btn = button("Просмотреть", self.show_results)
-        self.export_btn = button("Сформировать XML", self.export_xml, primary=True)
+        self.export_btn = QToolButton()
+        self.export_btn.setText("Сформировать XML")
+        self.export_btn.setObjectName("primary")
+        self.export_btn.clicked.connect(self.export_xml)
+        self.export_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        export_menu = QMenu(self.export_btn)
+        self.export_all_action = export_menu.addAction("Все протоколы", self.export_xml)
+        self.export_ready_action = export_menu.addAction("Только готовые протоколы", self.export_ready_xml)
+        self.export_btn.setMenu(export_menu)
         self.export_actions.addStretch()
         self.export_actions.addWidget(self.preview_btn)
         self.export_actions.addWidget(self.export_btn)
@@ -627,11 +638,17 @@ class MainWindow(QMainWindow):
         self.settings_btn.setEnabled(not self.busy)
         self.tabs.update_controls()
         refreshable = self.can_refresh_for_export()
-        self.export_btn.setEnabled(self.can_export or refreshable)
+        all_enabled = self.can_export or refreshable
+        ready_enabled = not self.busy and ready > 0
+        self.export_all_action.setEnabled(all_enabled)
+        self.export_ready_action.setEnabled(ready_enabled)
+        self.export_btn.setEnabled(all_enabled or ready_enabled)
         self.export_btn.setToolTip(
             "Перед сохранением программа проверит сведения в ФИФ ОЕИ." if refreshable else
             "Обновите исходные протоколы кнопкой «Перепроверить»." if self.workspace.file_issues else
-            "" if self.can_export else "Для выгрузки должны быть готовы все протоколы."
+            "" if self.can_export else
+            "Для выгрузки части протоколов выберите «Только готовые протоколы» в меню." if ready_enabled else
+            "Для выгрузки должны быть готовы все протоколы."
         )
         if restore_view:
             self.set_notice(self.workspace.notice)
@@ -738,29 +755,76 @@ class MainWindow(QMainWindow):
             self.save_xml()
         elif self.can_refresh_for_export():
             self.start_registry_checks(retry=(self.workspace.requests, self.workspace.type_numbers), after_check=self.save_xml)
+        elif self.export_ready_action.isEnabled():
+            self.set_notice("Для общего XML должны быть готовы все протоколы. Можно отдельно выгрузить готовые через меню.")
+
+    def export_ready_xml(self):
+        if self.busy:
+            return
+        self.recheck()
+        workspace = self.workspace
+        candidates = tuple(p for p in workspace.protocols if workspace.ready(p))
+        if not candidates:
+            self.set_notice("Нет полностью готовых протоколов для выгрузки.")
+            return
+        self.begin_xml("Проверяем исходные файлы готовых протоколов…")
+
+        def checked(_, error):
+            if isinstance(error, StaleSources):
+                self.mark_sources(error.issues)
+            elif error is not None:
+                self.finish_xml(error)
+                return
+            self.recheck()
+            protocols = tuple(p for p in candidates if workspace.ready(p))
+            if not protocols:
+                self.finish_xml()
+                self.set_notice("После проверки исходных файлов готовых протоколов нет. Уточните замечания и нажмите «Перепроверить».")
+                return
+            plan = ExportPlan.create(workspace, protocols, ready_only=True)
+            if plan.excluded and not confirm_export_plan(self, plan):
+                self.finish_xml()
+                return
+            self.prepare_xml(plan)
+
+        self.start_xml_task(lambda _: check_content(candidates), checked)
+
+    def begin_xml(self, notice):
+        self.exporting = True
+        self.expiry_timer.stop()
+        self.render()
+        self.set_notice(notice)
 
     def save_xml(self, destination=None, *, alternate_folder=None, refresh_after_dialog=True):
         if not self.can_export:
             return
-        workspace = self.workspace
-        protocols = tuple(workspace.protocols)
-        results = tuple(workspace.results)
-        self.exporting = True
-        self.expiry_timer.stop()
-        self.render()
-        self.set_notice("Проверяем исходные файлы Excel и готовим XML…")
+        plan = ExportPlan.create(self.workspace, self.workspace.protocols)
+        self.begin_xml("Проверяем исходные файлы Excel и готовим XML…")
+        self.prepare_xml(plan, destination, alternate_folder=alternate_folder, refresh_after_dialog=refresh_after_dialog)
+
+    def prepare_xml(self, plan, destination=None, *, alternate_folder=None, refresh_after_dialog=True):
+        workspace = self.tabs.workspaces[plan.workspace_id]
+        self.set_notice("Готовим XML…" if plan.ready_only else "Проверяем исходные файлы Excel и готовим XML…")
 
         def prepare(_):
-            check_content(protocols)
-            return format_packets(results, self.schema)
+            if not plan.ready_only:
+                check_content(plan.sources)
+            elif self.online and not plan.registry_current(self.registry):
+                raise RegistryExpired()
+            return format_packets(plan.results, self.schema)
 
         def prepared(packets, error):
-            if error is not None or workspace.file_issues:
-                self.finish_xml(error or StaleSources(workspace.file_issues.copy()))
+            issues = self.plan_file_issues(workspace, plan)
+            if error is not None or issues:
+                self.finish_xml(error or StaleSources(issues), plan=plan)
                 return
-            self.select_xml_output(workspace, protocols, packets, destination, alternate_folder, refresh_after_dialog)
+            self.select_xml_output(workspace, plan, packets, destination, alternate_folder, refresh_after_dialog)
 
         self.start_xml_task(prepare, prepared)
+
+    @staticmethod
+    def plan_file_issues(workspace, plan):
+        return {p.path: workspace.file_issues[p.path] for p in plan.protocols if p.path in workspace.file_issues}
 
     def start_xml_task(self, operation, completed):
         task = self.xml_thread = FileTask(operation, self)
@@ -776,8 +840,8 @@ class MainWindow(QMainWindow):
         task.deleteLater()
         completed(task.value, task.error)
 
-    def xml_stem(self):
-        name = self.workspace.protocols[0].number if len(self.workspace.protocols) == 1 else ""
+    def xml_stem(self, protocols):
+        name = protocols[0].number if len(protocols) == 1 else ""
         name = name or date.today().isoformat()
         return APP_NAME + "_" + re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).rstrip(". ")[:100]
 
@@ -799,8 +863,8 @@ class MainWindow(QMainWindow):
             self.set_notice("Срок проверки сведений ФИФ ОЕИ истёк. Нажмите «Сформировать XML» ещё раз.")
         return True
 
-    def select_xml_output(self, workspace, protocols, packets, destination, alternate_folder, refresh_after_dialog):
-        stem = self.xml_stem()
+    def select_xml_output(self, workspace, plan, packets, destination, alternate_folder, refresh_after_dialog):
+        stem = self.xml_stem(plan.protocols)
         try:
             automatic, configured_folder = self.storage.xml_output()
             if not automatic and (destination is None or len(destination[0]) != len(packets)):
@@ -811,34 +875,43 @@ class MainWindow(QMainWindow):
         if not automatic and destination is None:
             self.finish_xml()
             return
-        if workspace.file_issues:
-            self.finish_xml(StaleSources(workspace.file_issues.copy()))
+        if issues := self.plan_file_issues(workspace, plan):
+            self.finish_xml(StaleSources(issues), plan=plan)
             return
 
         def commit(folder=None):
             def resume():
                 self.save_xml(destination, alternate_folder=folder, refresh_after_dialog=False)
 
-            if self.online and any(self.registry.pending(workspace.requests, workspace.type_numbers)):
-                self.finish_xml()
-                self.defer_stale_export(resume, refresh_after_dialog)
+            def expired():
+                return self.online and not plan.registry_current(self.registry)
+
+            def registry_expired():
+                if plan.ready_only:
+                    self.finish_xml(RegistryExpired(), plan=plan)
+                else:
+                    self.finish_xml()
+                    self.defer_stale_export(resume, refresh_after_dialog)
+
+            if expired():
+                registry_expired()
                 return
 
             def check_registry():
-                if self.online and any(self.registry.pending(workspace.requests, workspace.type_numbers)):
+                if expired():
                     raise RegistryExpired()
 
             def write(_):
                 verified = {}
 
                 def freshness_check():
-                    if workspace.file_issues:
-                        raise StaleSources(workspace.file_issues.copy())
+                    if issues := self.plan_file_issues(workspace, plan):
+                        raise StaleSources(issues)
                     check_registry()
 
                 def before_publish():
                     freshness_check()
-                    verified.update(check_content(protocols))
+                    verified.update(check_content(plan.sources))
                     freshness_check()
 
                 def before_audit():
@@ -852,15 +925,15 @@ class MainWindow(QMainWindow):
                     paths, overwrite = (automatic_paths(target, stem, len(packets)), None) if automatic else destination
                     try:
                         return export(packets, self.schema, paths, self.storage, f"Сеанс Windows: {getuser()}",
-                                      overwrite=overwrite, before_publish=before_publish, before_audit=before_audit)
+                                      overwrite=overwrite, before_publish=before_publish, before_audit=before_audit,
+                                      excluded=tuple(asdict(item) for item in plan.excluded), ready_only=plan.ready_only)
                     except FileExistsError:
                         if not automatic or attempt == 2:
                             raise
 
             def completed(files, error):
                 if isinstance(error, RegistryExpired):
-                    self.finish_xml()
-                    self.defer_stale_export(resume, refresh_after_dialog)
+                    registry_expired()
                 elif isinstance(error, OSError) and automatic and folder is None:
                     logging.warning("Не удалось сохранить XML в настроенную папку", exc_info=error)
                     if message(self, "Сохранение XML",
@@ -874,19 +947,22 @@ class MainWindow(QMainWindow):
                     self.finish_xml()
                     self.set_notice("XML не сохранён.")
                 else:
-                    self.finish_xml(error, files, manual=not automatic)
+                    self.finish_xml(error, files, manual=not automatic, plan=plan)
 
             self.set_notice("Проверяем актуальность исходных файлов и сохраняем XML…")
             self.start_xml_task(write, completed)
 
         commit(alternate_folder)
 
-    def finish_xml(self, error=None, files=None, *, manual=False):
+    def finish_xml(self, error=None, files=None, *, manual=False, plan=None):
         self.exporting = False
         self.render()
         self.schedule_expiry()
         if isinstance(error, StaleSources):
-            self.reject_stale_export(error.issues)
+            self.reject_stale_export(error.issues, ready_only=bool(plan and plan.ready_only))
+        elif isinstance(error, RegistryExpired):
+            self.recheck()
+            self.set_notice("XML не сформирован. Истёк срок проверки включённых сведений ФИФ ОЕИ. Нажмите «Перепроверить».")
         elif isinstance(error, ValueError):
             logging.error("Ошибка проверки формата XML", exc_info=error)
             message(self, "Проверка формата XML", str(error), error=True)
@@ -894,19 +970,22 @@ class MainWindow(QMainWindow):
             logging.error("Ошибка формирования XML", exc_info=error)
             message(self, "Сохранение XML", "Не удалось сохранить XML. Проверьте права доступа и свободное место.", error=True)
         elif files:
-            self.report_saved_xml(files, manual)
+            self.report_saved_xml(files, manual, plan)
 
-    def reject_stale_export(self, issues):
+    def reject_stale_export(self, issues, *, ready_only=False):
         self.mark_sources(issues)
         logging.info("Формирование XML остановлено: изменились или недоступны исходные файлы (%d)", len(issues))
-        self.set_notice("XML не сформирован. Исходные файлы изменились или недоступны. Нажмите «Перепроверить».")
+        retry = " Затем запустите выгрузку снова." if ready_only else ""
+        self.set_notice("XML не сформирован. Исходные файлы изменились или недоступны. Нажмите «Перепроверить»." + retry)
 
-    def report_saved_xml(self, files, manual):
+    def report_saved_xml(self, files, manual, plan):
         if manual:
             try:
                 self.storage.set_setting("output_folder", str(files[0].parent))
             except sqlite3.Error:
                 logging.exception("Не удалось запомнить папку ручного сохранения")
-        suffix = f" · файлов {len(files)}" if len(files) > 1 else ""
+        suffix = f" из {len(plan.protocols)} протоколов · исключено {len(plan.excluded)}" if plan.ready_only else ""
+        if len(files) > 1:
+            suffix += f" · файлов {len(files)}"
         location = files[0].parent if len(files) > 1 else files[0]
-        self.set_notice(f"XML сохранён: {len(self.workspace.results)} записей{suffix}\n{location}")
+        self.set_notice(f"XML сохранён: {len(plan.results)} записей{suffix}\n{location}")

@@ -247,7 +247,8 @@ def _file_identity(stat):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
-def export(packets, schema, paths, storage, confirmer, *, overwrite=None, before_publish=None, before_audit=None):
+def export(packets, schema, paths, storage, confirmer, *, overwrite=None, before_publish=None, before_audit=None,
+           excluded=(), ready_only=False):
     if schema.hash != SCHEMA_HASH or not paths or len(paths) != len(packets):
         raise ValueError("Пути сохранения не соответствуют проверенному пакету.")
     if len(set(paths)) != len(paths) or any(path.parent != paths[0].parent for path in paths):
@@ -279,6 +280,7 @@ def export(packets, schema, paths, storage, confirmer, *, overwrite=None, before
                         "serial": asdict(result.instrument),
                         "fields": {key: asdict(value) for key, value in result.fields.items()},
                         "equipment": [asdict(item) for item in result.equipment],
+                        **({"export_mode": "ready_only"} if ready_only else {}),
                     }))
             if before_publish:
                 before_publish()
@@ -300,7 +302,7 @@ def export(packets, schema, paths, storage, confirmer, *, overwrite=None, before
                 verify_disk_content(path.read_bytes(), expected, schema)
             if before_audit:
                 before_audit()
-            storage.record_export(uuid4().hex[:12], directory, files, schema.hash, RULES, [], confirmer, audit_items)
+            storage.record_export(uuid4().hex[:12], directory, files, schema.hash, RULES, list(excluded), confirmer, audit_items)
         except Exception:
             for path in reversed(written):
                 if overwrite is not None:

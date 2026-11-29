@@ -356,7 +356,7 @@ class InterfaceTests(unittest.TestCase):
             main.import_paths([file])
             self.wait_for_import(main)
             self.assertEqual(sum(server.calls.values()), 3)
-            self.assertFalse(main.export_btn.isEnabled())
+            self.assertFalse(main.export_all_action.isEnabled())
             [record] = main.results
             self.assertTrue(record.incomplete_measurements)
             common = " ".join(record.shared_issues)
@@ -414,7 +414,7 @@ class InterfaceTests(unittest.TestCase):
             for prefix in ("/mit?number=56560-14", "/mieta?", "/vri?", "/vri/1-41"):
                 self.assertTrue(any(url.startswith(prefix) for url in server.calls), prefix)
             self.assertFalse(any("11111-11" in url or "22222-22" in url for url in server.calls))
-            self.assertFalse(main.export_btn.isEnabled())
+            self.assertFalse(main.export_all_action.isEnabled())
             self.assertFalse(main.can_refresh_for_export())
             dialog = ProtocolDialog(main)
             labels = [widget.text() for widget in dialog.scroll.widget().findChildren(QLabel)]
@@ -525,7 +525,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertIn("владельца", " ".join(record.data_issues))
             self.assertFalse(record.registry_issues)
             self.assertTrue(record.registry_pending)
-            self.assertFalse(main.export_btn.isEnabled())
+            self.assertFalse(main.export_all_action.isEnabled())
             self.assertFalse(main.can_refresh_for_export())
             dialog = ProtocolDialog(main)
             labels = [widget.text() for widget in dialog.scroll.widget().findChildren(QLabel)]
@@ -572,7 +572,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertEqual(len(main.protocols), 3)
             self.assertFalse(main.remove_btn.isEnabled())
             self.assertEqual(sum(not item.blockers for item in main.results), 2)
-            self.assertFalse(main.export_btn.isEnabled())
+            self.assertFalse(main.export_all_action.isEnabled())
             with patch.object(main, "choose_xml_path") as dialog:
                 main.export_xml()
                 dialog.assert_not_called()
@@ -613,7 +613,7 @@ class InterfaceTests(unittest.TestCase):
             main.remove_btn.click()
             self.assertIn("Протоколов 0", main.summary.text())
             self.assertFalse(main.remove_btn.isEnabled())
-            self.assertFalse(main.export_btn.isEnabled())
+            self.assertFalse(main.export_all_action.isEnabled())
             self.assertTrue(all(protocol.path.is_file() for protocol in (first, second, third)))
             main.close()
 
@@ -687,7 +687,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertTrue(any("/mit?number=34039-07" in url for url in server.calls))
             self.assertEqual(sum(server.calls.values()), 3)
             self.assertEqual(main.workspace.type_lookups, {"34039-07": TypeLookup(title="Тип 34039-07")})
-            self.assertFalse(main.export_btn.isEnabled())
+            self.assertFalse(main.export_all_action.isEnabled())
             preview = ProtocolDialog(main)
             texts = "\n".join(label.text() for label in preview.findChildren(QLabel))
             self.assertIn("34039-07 · Тип 34039-07", texts)
@@ -806,7 +806,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertEqual(main.source_model.marked_paths, {file})
             self.assertEqual(sum(server.calls.values()), 5)
             self.assertFalse(main.can_export)
-            self.assertFalse(main.export_btn.isEnabled())
+            self.assertFalse(main.export_all_action.isEnabled())
             self.assertEqual(main.source_model.rows[0][1][-1], "Требуется исправление")
             self.assertEqual(main.source_model.rows[1][1][-1], "Готов")
             details = ProtocolDialog(main, main.protocols[0])
@@ -858,7 +858,7 @@ class InterfaceTests(unittest.TestCase):
             with patch.object(main, "choose_xml_path", return_value=output) as chooser:
                 main.export_btn.click()
                 self.assertTrue(main.busy)
-                self.assertFalse(main.export_btn.isEnabled())
+                self.assertFalse(main.export_all_action.isEnabled())
                 chooser.assert_not_called()
                 self.wait_for_import(main)
                 chooser.assert_called_once()
@@ -1621,7 +1621,7 @@ class InterfaceTests(unittest.TestCase):
             protocol = fixture(folder / "Выбранный.xlsx", "Недостаточно данных для XML", "001B6", temperature=None)
             main.protocols = [protocol]
             main.recheck()
-            self.assertFalse(main.export_btn.isEnabled())
+            self.assertFalse(main.export_all_action.isEnabled())
             notices = []
 
             def batch(jobs, *, replace_existing, progress):

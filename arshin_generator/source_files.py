@@ -106,7 +106,10 @@ def check_content(protocols):
             issues[path] = CHANGED
         except OSError:
             issues[path] = UNAVAILABLE
+    try:
+        check_stamps(verified)
+    except StaleSources as exc:
+        issues.update(exc.issues)
     if issues:
         raise StaleSources(issues)
-    check_stamps(verified)
     return verified

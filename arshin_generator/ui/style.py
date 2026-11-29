@@ -39,12 +39,15 @@ QPushButton:hover, QToolButton:hover {{
 }}
 QPushButton:pressed, QToolButton:pressed {{ background: {SELECTION}; }}
 QPushButton:focus, QToolButton:focus, QPushButton:default {{ border-color: {FOCUS}; }}
-QPushButton#primary {{
+QPushButton#primary, QToolButton#primary {{
     color: {SURFACE}; background: {ACCENT}; border-color: {ACCENT}; font-weight: 600;
 }}
-QPushButton#primary:hover {{ background: {ACCENT_HOVER}; }}
-QPushButton#primary:pressed {{ background: {ACCENT_PRESSED}; }}
-QPushButton#primary:focus {{ border-color: {SURFACE}; outline: 1px solid {FOCUS}; }}
+QPushButton#primary:hover, QToolButton#primary:hover {{ background: {ACCENT_HOVER}; }}
+QPushButton#primary:pressed, QToolButton#primary:pressed {{ background: {ACCENT_PRESSED}; }}
+QPushButton#primary:focus, QToolButton#primary:focus {{ border-color: {SURFACE}; outline: 1px solid {FOCUS}; }}
+QToolButton#primary {{ padding-right: 21px; }}
+QToolButton#primary::menu-button {{ width: 16px; border-left: 1px solid #6d87a2; }}
+QToolButton#primary::menu-arrow {{ width: 8px; height: 6px; }}
 QToolButton#pdfAction {{
     color: {SURFACE}; background: {PDF_ACCENT}; border-color: {PDF_ACCENT}; font-weight: 600;
     padding-right: 21px;
@@ -53,7 +56,7 @@ QToolButton#pdfAction:hover {{ background: {PDF_HOVER}; }}
 QToolButton#pdfAction:pressed {{ background: {PDF_PRESSED}; }}
 QToolButton#pdfAction::menu-button {{ width: 16px; border-left: 1px solid #60927d; }}
 QToolButton#pdfAction::menu-arrow {{ width: 8px; height: 6px; }}
-QPushButton:disabled, QToolButton:disabled, QPushButton#primary:disabled, QToolButton#pdfAction:disabled {{
+QPushButton:disabled, QToolButton:disabled, QPushButton#primary:disabled, QToolButton#primary:disabled, QToolButton#pdfAction:disabled {{
     color: {DISABLED_INK}; background: {DISABLED_SURFACE}; border-color: {BORDER};
 }}
 QProgressBar {{ border: 1px solid {BORDER}; background: {HEADER}; border-radius: 2px; min-height: 7px; max-height: 7px; }}

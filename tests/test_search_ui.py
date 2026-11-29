@@ -4,19 +4,18 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from openpyxl import Workbook
 from pypdf import PdfReader
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtTest import QTest
 
 from arshin_generator import readers
-from arshin_generator.domain import Datum, Equipment, Instrument
 from arshin_generator.excel_pdf import render_workbook
 from arshin_generator.pdf_export import create_pdfs, plan_pdf
 from arshin_generator.registry import EquipmentLookup, lookup_key
 from arshin_generator.source_files import CHANGED
 from arshin_generator.ui.window_preferences import COLUMNS_SETTING, GEOMETRY_SETTING
 from tests import test_workspaces
+from tests.other_reader import OtherReader, write_other_book
 from tests.test_pdf import write_pdf
 from tests.test_public_registry import registry_http
 from tests.test_workflow import fixture
@@ -56,7 +55,7 @@ class SearchTests(unittest.TestCase):
                     patch.object(main.tabs, "save") as save:
                 for query, expected in (
                     ("  партия-альФа  ", [batch.path]), ("АЛЬФ", [batch.path]), ("журнал-x55", [batch.path]),
-                    ("002b6", [batch.path]), ("0002b6", []), ("009с6", [different.path]), ("009c6", []),
+                    ("002b6", [batch.path]), ("0002b6", []), ("009с6", [different.path]), ("009c6", [different.path]), ("009k6", []),
                     ("56560-14", [batch.path, different.path]), ("тсп/тсм", [batch.path, different.path]),
                     ("тсп-0193", [batch.path, different.path]), ("   ", [batch.path, different.path]),
                 ):
@@ -94,7 +93,7 @@ class SearchTests(unittest.TestCase):
             self.assertTrue(main.recheck_btn.isEnabled())
             main.search_input.setText("альфа")
             self.assertEqual(self.visible(main), [done.path])
-            self.assertFalse(main.export_btn.isEnabled())
+            self.assertFalse(main.export_all_action.isEnabled())
             self.assertEqual(main.summary.text(), "Протоколов 4  ·  Приборов 4  ·  Готово 1")
             fixed = fixture(error.path, "Альфа-2", "002B6", sticker="")
             with patch("arshin_generator.ui.main.read_protocol", wraps=readers.read_protocol) as reader:
@@ -115,7 +114,7 @@ class SearchTests(unittest.TestCase):
             main.search_input.setText("Видимый")
             self.assertEqual(self.visible(main), [first.path])
             self.assertTrue(all("Один номер наклейки" in " ".join(record.data_issues) for record in main.results))
-            self.assertFalse(main.export_btn.isEnabled())
+            self.assertFalse(main.export_all_action.isEnabled())
 
     def test_marks_selection_actions_and_tab_filters(self):
         main = self.window()
@@ -252,38 +251,11 @@ class SearchTests(unittest.TestCase):
         self.assertFalse(restored.isMinimized() or restored.isMaximized())
 
     def test_second_reader_integrates_with_search_filter_tabs_and_multipage_pdf(self):
-        class OtherReader:
-            VERSION = "test-other"
-            DISPLAY_NAME = "Другой тип"
-
-            @staticmethod
-            def matches(book):
-                return "Карточка" in book.sheetnames
-
-            @staticmethod
-            def read(book, protocol):
-                card = book["Карточка"]
-                protocol.number = card["C4"].value
-                protocol.declared = 1
-                protocol.fields["type_number"] = Datum("34039-07", "Карточка!A7")
-                protocol.instruments.append(Instrument(card["E9"].value, card["E9"].value, "Карточка!E9", outcome="pass"))
-                protocol.equipment.append(Equipment("СИ", "Карточка!A12", "10000-10", "001", "СИ",
-                                                    category="mis", type_number="10000-10"))
-
-            prepare_pdf = Mock(return_value=("Лист печати", "Приложение"))
-
         main = self.window()
         original = main.workspace
         first = fixture(self.root / "rtd.xlsx", "ТСП", "001B6", sticker="")
         other = self.root / "other.xlsx"
-        book = Workbook()
-        book.active.title = "Карточка"
-        book.active["C4"] = "Протокол 45"
-        book.active["E9"] = "00018Z"
-        book.create_sheet("Лист печати")
-        book.create_sheet("Приложение")
-        book.save(other)
-        book.close()
+        write_other_book(other, owner="")
         with patch.object(readers, "READERS", (*readers.READERS, OtherReader)):
             self.open_files(main, first.path, other)
             self.assertEqual([p.reader for p in main.protocols], [first.reader, OtherReader.VERSION])
@@ -317,9 +289,10 @@ class SearchTests(unittest.TestCase):
                 render_workbook(app, reader.prepare_pdf, source, path, object())
 
             session.render.side_effect = render
-            [result] = create_pdfs(plan_pdf([other], self.root), session_factory=lambda: session)
+            with patch.object(OtherReader, "prepare_pdf", wraps=OtherReader.prepare_pdf) as adapter:
+                [result] = create_pdfs(plan_pdf([other], self.root), session_factory=lambda: session)
+                adapter.assert_called_once_with(excel, other)
             self.assertEqual(result.status, "created")
             self.assertEqual(session.render.call_args.args[0], OtherReader.VERSION)
-            OtherReader.prepare_pdf.assert_called_once_with(excel, other)
             self.assertEqual([call.args[0] for call in excel.Worksheets.call_args_list], ["Лист печати", "Приложение"])
             self.assertEqual(len(PdfReader(self.root / "other.pdf").pages), 2)
