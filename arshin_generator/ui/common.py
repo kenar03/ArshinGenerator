@@ -62,6 +62,15 @@ def display(value):
     return str(value) if value not in (None, "") else "—"
 
 
+def export_time(value):
+    if not value:
+        return "—"
+    try:
+        return datetime.fromisoformat(value).astimezone().strftime("%d.%m.%Y, %H:%M")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "—"
+
+
 class TableModel(QAbstractTableModel):
     def __init__(self, headers, parent=None):
         super().__init__(parent)

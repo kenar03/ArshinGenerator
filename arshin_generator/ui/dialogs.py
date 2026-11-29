@@ -1,20 +1,18 @@
-import json
+from hashlib import sha256
 import logging
-from pathlib import Path
-import sqlite3
 
 from lxml import etree
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFontDatabase, QTextCursor
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QFileDialog, QHBoxLayout, QLineEdit, QPlainTextEdit, QTabWidget, QTreeWidget,
+    QComboBox, QDialog, QHBoxLayout, QLineEdit, QPlainTextEdit, QTabWidget, QTreeWidget,
     QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from ..arshin import NS, open_xml
+from ..arshin import NS, inspect_xml, open_xml, read_xml
 from ..registry import CATEGORIES
-from ..storage import PORTAL_STATES
-from .common import Form, apply_dialog_icon, button, fit_window, label, message, selected, table
+from .common import apply_dialog_icon, button, fit_window, label, message, selected, table
+from .export_history import HistoryDialog
 
 TAGS = {
     "application": "Пакет поверок", "result": "Результат поверки", "miInfo": "Сведения о СИ",
@@ -60,13 +58,14 @@ def tree_items(element, parent):
 
 
 class XmlDialog(QDialog):
-    def __init__(self, parent, paths, schema, protocols=None):
+    def __init__(self, parent, paths, schema, protocols=None, *, file_hashes=None):
         super().__init__(parent)
         apply_dialog_icon(self)
         self.setWindowTitle("Просмотр и проверка XML")
         fit_window(self, 930, 650)
         self.schema = schema
         self.protocols = protocols or {}
+        self.file_hashes = file_hashes
         self.paths = paths
         self.records = []
         layout = QVBoxLayout(self)
@@ -83,6 +82,9 @@ class XmlDialog(QDialog):
         layout.addLayout(row)
         self.status = label("")
         layout.addWidget(self.status)
+        self.provenance = label("")
+        self.provenance.setVisible(file_hashes is not None)
+        layout.addWidget(self.provenance)
         self.tabs = QTabWidget()
         body = QWidget()
         body_layout = QHBoxLayout(body)
@@ -135,8 +137,23 @@ class XmlDialog(QDialog):
     def load(self, path):
         self.records = []
         self.raw.clear()
+        self.provenance.clear()
+        protocols = self.protocols
         try:
-            root, issues, details = open_xml(path, self.schema)
+            if self.file_hashes is None:
+                root, issues, details = open_xml(path, self.schema)
+            else:
+                data = read_xml(path)
+                expected = self.file_hashes.get(path.name)
+                if not expected:
+                    self.provenance.setText("Открыт файл по сохранённому пути. Контрольная сумма этой выгрузки отсутствует.")
+                    protocols = {}
+                elif sha256(data).hexdigest() != expected:
+                    self.provenance.setText("Файл отличается от сохранённого при этой выгрузке. Открыта текущая версия файла.")
+                    protocols = {}
+                else:
+                    self.provenance.setText("Контрольная сумма совпадает с сохранённой при выгрузке.")
+                root, issues, details = inspect_xml(data, self.schema)
             self.raw.setPlainText(etree.tostring(root.getroottree(), encoding="unicode", pretty_print=True))
             for position, record in enumerate(root.findall(f"{{{NS}}}result")):
                 serial_number = next(iter(record.xpath(
@@ -148,7 +165,7 @@ class XmlDialog(QDialog):
                 )
                 type_number = record.findtext(f".//{{{NS}}}mitypeNumber", "")
                 identity = (serial_number, day, type_number)
-                protocol = self.protocols.get((path.name, position, *identity), self.protocols.get(identity, ""))
+                protocol = protocols.get((path.name, position, *identity), protocols.get(identity, ""))
                 self.records.append((record, (serial_number, day, title), protocol))
             summary = "Есть ошибки XML или размера." if issues else "XML соответствует выбранной XSD."
             self.status.setText(f"{summary}  Записей: {len(self.records)}.  {self.schema.path.name}")
@@ -156,7 +173,7 @@ class XmlDialog(QDialog):
             if details:
                 logging.warning("Проверка %s: %s", path, "\n".join(details))
         except (ValueError, OSError) as exc:
-            self.status.setText("Файл не удалось открыть.")
+            self.status.setText("Файл отсутствует или недоступен." if isinstance(exc, OSError) else str(exc))
             self.errors.setPlainText(str(exc))
         self.filter()
 
@@ -192,76 +209,3 @@ class XmlDialog(QDialog):
             self.raw.moveCursor(QTextCursor.MoveOperation.Start)
             if not self.raw.find(term):
                 message(self, "Поиск по XML", "Фраза не найдена в тексте файла.")
-
-
-class HistoryDialog(QDialog):
-    def __init__(self, parent, storage, schema):
-        super().__init__(parent)
-        apply_dialog_icon(self)
-        self.setWindowTitle("История XML")
-        self.resize(960, 560)
-        self.storage = storage
-        self.schema = schema
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.addWidget(label("История XML", "heading"))
-        self.table, self.model = table(("Дата формирования", "Файлов", "Статус", "Папка"), (170, 68, 210))
-        layout.addWidget(self.table, 1)
-        row = QHBoxLayout()
-        row.addWidget(button("Открыть XML", self.open))
-        row.addWidget(button("Подтвердить статус в кабинете", self.status))
-        row.addWidget(button("Резервная копия базы", self.backup))
-        row.addStretch()
-        row.addWidget(button("Закрыть", self.accept))
-        layout.addLayout(row)
-        self.table.doubleClicked.connect(self.open)
-        self.refresh()
-
-    def refresh(self):
-        self.model.update([
-            (r, (r["created"][:19].replace("T", " "), len(json.loads(r["files"])), r["status"], r["directory"]))
-            for r in self.storage.history()
-        ])
-        if self.model.rows:
-            self.table.selectRow(0)
-
-    def open(self, *_):
-        row = selected(self.table)
-        if row:
-            paths = [Path(row["directory"]) / name for name in json.loads(row["files"])]
-            XmlDialog(self, paths, self.schema, self.storage.export_context(row["id"])).exec()
-
-    def status(self):
-        row = selected(self.table)
-        if not row:
-            return
-        form = Form(self, "Статус пакета", "Укажите фактический статус из личного кабинета.",
-                    size=(540, 300), save="Подтвердить")
-        form.field("status", "Статус", value=row["status"], choices=[(state, state) for state in PORTAL_STATES])
-        form.field("evidence", "Ссылка или номер заявки")
-        form.field("confirmer", "Сотрудник", value=self.storage.setting("confirmer"))
-
-        def validate(values):
-            if not values["evidence"] or not values["confirmer"]:
-                raise ValueError("Укажите подтверждение из личного кабинета и имя сотрудника.")
-
-        form.validate = validate
-        if form.exec():
-            values = form.values()
-            try:
-                self.storage.change_status(row["id"], values["status"], values["evidence"], values["confirmer"])
-            except (ValueError, sqlite3.Error) as exc:
-                message(self, "Статус пакета", str(exc), error=True)
-            else:
-                self.refresh()
-
-    def backup(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Сохранить резервную копию", "arshin-backup.sqlite3",
-                                              "Резервная копия SQLite (*.sqlite3)")
-        if path:
-            try:
-                self.storage.backup(Path(path))
-            except (ValueError, OSError, sqlite3.Error) as exc:
-                message(self, "Резервная копия", str(exc), error=True)
-            else:
-                message(self, "Резервная копия", "Резервная копия создана.")

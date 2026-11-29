@@ -24,8 +24,9 @@ from ..source_files import (CHANGED, SOURCE_MESSAGES, StaleSources, absolute_pat
                             paths_to_reload)
 from ..verification import RegistrySession
 from .common import apply_dialog_icon, button, fit_window, label, message, selected, table
+from .dialogs import HistoryDialog
 from .file_tasks import FileTask
-from .export_confirmation import confirm_export_plan
+from .export_confirmation import confirm_export_plan, confirm_repeat_export
 from .protocol_list import STATUS_FILTERS, ProtocolCheckDelegate, ProtocolHeader, ProtocolTableModel
 from .protocols import ProtocolDialog
 from .pdf import PdfControls
@@ -150,6 +151,7 @@ class MainWindow(QMainWindow):
         self.xml_thread = None
         self.xml_callback = None
         self.exporting = False
+        self.history_dialog = None
         self.after_registry_check = None
         self.registry_report = None
         self.reload_notice_pending = None
@@ -172,6 +174,8 @@ class MainWindow(QMainWindow):
 
         header = QHBoxLayout()
         header.addWidget(label("Протоколы поверки", "workTitle"), 1)
+        self.history_btn = button("История экспорта", self.show_history)
+        header.addWidget(self.history_btn, alignment=Qt.AlignmentFlag.AlignTop)
         self.settings_btn = button("Настройки", self.laboratory_settings)
         header.addWidget(self.settings_btn, alignment=Qt.AlignmentFlag.AlignTop)
         layout.addLayout(header)
@@ -335,6 +339,8 @@ class MainWindow(QMainWindow):
             event.ignore()
         else:
             self.expiry_timer.stop()
+            if self.history_dialog is not None:
+                self.history_dialog.close()
             self.tabs.save()
             save_preferences(self, self.source.horizontalHeader(), self.storage,
                              self.window_was_maximized if self.isMinimized() else self.isMaximized())
@@ -720,6 +726,18 @@ class MainWindow(QMainWindow):
         if laboratory_settings(self, self.storage):
             self.start_registry_checks()
 
+    def show_history(self):
+        if self.history_dialog is None:
+            self.history_dialog = HistoryDialog(self, self.storage, self.schema)
+            self.history_dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            self.history_dialog.finished.connect(self.history_closed)
+        self.history_dialog.show()
+        self.history_dialog.raise_()
+        self.history_dialog.activateWindow()
+
+    def history_closed(self):
+        self.history_dialog = None
+
     def output_folder(self):
         documents = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
         saved = self.storage.setting("output_folder")
@@ -795,14 +813,16 @@ class MainWindow(QMainWindow):
         self.render()
         self.set_notice(notice)
 
-    def save_xml(self, destination=None, *, alternate_folder=None, refresh_after_dialog=True):
+    def save_xml(self, destination=None, *, alternate_folder=None, refresh_after_dialog=True, repeat_approval=None):
         if not self.can_export:
             return
         plan = ExportPlan.create(self.workspace, self.workspace.protocols)
         self.begin_xml("Проверяем исходные файлы Excel и готовим XML…")
-        self.prepare_xml(plan, destination, alternate_folder=alternate_folder, refresh_after_dialog=refresh_after_dialog)
+        self.prepare_xml(plan, destination, alternate_folder=alternate_folder, refresh_after_dialog=refresh_after_dialog,
+                         repeat_approval=repeat_approval)
 
-    def prepare_xml(self, plan, destination=None, *, alternate_folder=None, refresh_after_dialog=True):
+    def prepare_xml(self, plan, destination=None, *, alternate_folder=None, refresh_after_dialog=True,
+                    repeat_approval=None):
         workspace = self.tabs.workspaces[plan.workspace_id]
         self.set_notice("Готовим XML…" if plan.ready_only else "Проверяем исходные файлы Excel и готовим XML…")
 
@@ -811,14 +831,29 @@ class MainWindow(QMainWindow):
                 check_content(plan.sources)
             elif self.online and not plan.registry_current(self.registry):
                 raise RegistryExpired()
-            return format_packets(plan.results, self.schema)
+            packets = format_packets(plan.results, self.schema)
+            key = plan.approval_key(packets)
+            matches = [] if key == repeat_approval else plan.previous_exports(packets, self.storage, self.schema.hash)
+            return packets, key, matches
 
-        def prepared(packets, error):
+        def prepared(value, error):
             issues = self.plan_file_issues(workspace, plan)
             if error is not None or issues:
                 self.finish_xml(error or StaleSources(issues), plan=plan)
                 return
-            self.select_xml_output(workspace, plan, packets, destination, alternate_folder, refresh_after_dialog)
+            packets, key, matches = value
+            approved = repeat_approval if key == repeat_approval else None
+            if matches:
+                if not confirm_repeat_export(self, matches):
+                    self.finish_xml()
+                    self.set_notice("Выгрузка отменена.")
+                    return
+                if self.online and not plan.registry_current(self.registry):
+                    self.finish_xml(RegistryExpired(), plan=plan)
+                    return
+                approved = key
+            self.select_xml_output(workspace, plan, packets, destination, alternate_folder, refresh_after_dialog,
+                                   approved)
 
         self.start_xml_task(prepare, prepared)
 
@@ -863,7 +898,8 @@ class MainWindow(QMainWindow):
             self.set_notice("Срок проверки сведений ФИФ ОЕИ истёк. Нажмите «Сформировать XML» ещё раз.")
         return True
 
-    def select_xml_output(self, workspace, plan, packets, destination, alternate_folder, refresh_after_dialog):
+    def select_xml_output(self, workspace, plan, packets, destination, alternate_folder, refresh_after_dialog,
+                          repeat_approval):
         stem = self.xml_stem(plan.protocols)
         try:
             automatic, configured_folder = self.storage.xml_output()
@@ -881,7 +917,8 @@ class MainWindow(QMainWindow):
 
         def commit(folder=None):
             def resume():
-                self.save_xml(destination, alternate_folder=folder, refresh_after_dialog=False)
+                self.save_xml(destination, alternate_folder=folder, refresh_after_dialog=False,
+                              repeat_approval=repeat_approval)
 
             def expired():
                 return self.online and not plan.registry_current(self.registry)
@@ -956,12 +993,10 @@ class MainWindow(QMainWindow):
 
     def finish_xml(self, error=None, files=None, *, manual=False, plan=None):
         self.exporting = False
-        self.render()
-        self.schedule_expiry()
+        self.recheck(inputs_checked=True, restore_view=True)
         if isinstance(error, StaleSources):
             self.reject_stale_export(error.issues, ready_only=bool(plan and plan.ready_only))
         elif isinstance(error, RegistryExpired):
-            self.recheck()
             self.set_notice("XML не сформирован. Истёк срок проверки включённых сведений ФИФ ОЕИ. Нажмите «Перепроверить».")
         elif isinstance(error, ValueError):
             logging.error("Ошибка проверки формата XML", exc_info=error)
@@ -970,6 +1005,8 @@ class MainWindow(QMainWindow):
             logging.error("Ошибка формирования XML", exc_info=error)
             message(self, "Сохранение XML", "Не удалось сохранить XML. Проверьте права доступа и свободное место.", error=True)
         elif files:
+            if self.history_dialog is not None:
+                self.history_dialog.refresh()
             self.report_saved_xml(files, manual, plan)
 
     def reject_stale_export(self, issues, *, ready_only=False):

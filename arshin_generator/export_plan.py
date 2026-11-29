@@ -1,8 +1,12 @@
+from collections import defaultdict
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 
+from .arshin import record_digest
 from .domain import Protocol, Result
 from .source_files import FileStamp, SOURCE_MESSAGES
+from .validation import RULES
 from .workspace import RESTORED_PROTOCOL_HINT, registry_requirements
 
 
@@ -19,6 +23,16 @@ class ExportSource:
     path: Path
     source_stamp: FileStamp
     digest: str
+
+
+@dataclass(frozen=True)
+class PreviousExport:
+    protocol: str
+    source: Path
+    total: int
+    matched: int
+    identical: int
+    latest: str | None
 
 
 @dataclass(frozen=True)
@@ -47,6 +61,31 @@ class ExportPlan:
         return (len(equipment) == len(self.request_keys) and len(types) == len(self.type_numbers)
                 and all(lookup.state in {"found", "choice"} for lookup in equipment.values())
                 and all(lookup.title for lookup in types.values()))
+
+    def approval_key(self, packets):
+        return (self.workspace_id, self.ready_only, self.excluded,
+                tuple((source.path, source.digest, protocol.number)
+                      for source, protocol in zip(self.sources, self.protocols)),
+                tuple(sha256(payload).digest() for payload, _ in packets))
+
+    def previous_exports(self, packets, storage, schema_hash):
+        records = [(result, (result.identity, record_digest(signature)))
+                   for _, items in packets for result, signature in items]
+        found = storage.export_matches((key for _, key in records), rules=RULES, schema_hash=schema_hash)
+        totals, matches = defaultdict(int), defaultdict(list)
+        for result, key in records:
+            protocol = id(result.protocol)
+            totals[protocol] += 1
+            if key in found:
+                matches[protocol].append(found[key])
+        result = []
+        for protocol in self.protocols:
+            key = id(protocol)
+            if prior := matches.get(key):
+                result.append(PreviousExport(protocol.number or protocol.path.name, protocol.path,
+                                             totals[key], len(prior), sum(same for _, same in prior),
+                                             max((day for day, _ in prior if day), default=None)))
+        return result
 
 
 def explain_exclusion(workspace, protocol):

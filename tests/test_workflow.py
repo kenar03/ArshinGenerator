@@ -954,7 +954,7 @@ class WorkflowTests(unittest.TestCase):
         results = self.checked(p)
 
         class NoAudit:
-            def record_export(self, *_):
+            def record_export(self, *args, **kwargs):
                 raise OSError("disk")
 
         with self.assertRaises(OSError):

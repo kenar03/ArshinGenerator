@@ -127,6 +127,10 @@ def signature(element):
     )
 
 
+def record_digest(record_signature):
+    return sha256(repr(record_signature).encode()).hexdigest()
+
+
 def friendly(entries) -> list[str]:
     messages = []
     for error in entries:
@@ -273,8 +277,9 @@ def export(packets, schema, paths, storage, confirmer, *, overwrite=None, before
                     os.fsync(stream.fileno())
                 verify_disk_content((stage / name).read_bytes(), expected, schema)
                 for position, (result, record) in enumerate(expected):
-                    audit_items.append((result.identity, sha256(repr(record).encode()).hexdigest(), {
+                    audit_items.append((result.identity, record_digest(record), {
                         "protocol": result.protocol.number, "reader": result.protocol.reader,
+                        "reader_name": result.protocol.reader_name,
                         "file": name, "position": position, "source": str(result.protocol.path),
                         "digest": result.protocol.digest,
                         "serial": asdict(result.instrument),
@@ -298,11 +303,15 @@ def export(packets, schema, paths, storage, confirmer, *, overwrite=None, before
                 else:
                     os.link(pending, path)
                 written.append(path)
+            file_hashes = {}
             for path, (_, expected) in zip(paths, packets):
-                verify_disk_content(path.read_bytes(), expected, schema)
+                payload = path.read_bytes()
+                verify_disk_content(payload, expected, schema)
+                file_hashes[path.name] = sha256(payload).hexdigest()
             if before_audit:
                 before_audit()
-            storage.record_export(uuid4().hex[:12], directory, files, schema.hash, RULES, list(excluded), confirmer, audit_items)
+            storage.record_export(uuid4().hex[:12], directory, files, schema.hash, RULES, list(excluded), confirmer,
+                                  audit_items, mode="ready_only" if ready_only else "all", file_hashes=file_hashes)
         except Exception:
             for path in reversed(written):
                 if overwrite is not None:
@@ -313,11 +322,15 @@ def export(packets, schema, paths, storage, confirmer, *, overwrite=None, before
     return paths
 
 
-def open_xml(path: Path, schema: Schema):
+def read_xml(path: Path):
     with path.open("rb") as file:
         data = file.read(20_000_001)
     if len(data) > 20_000_000:
         raise ValueError("Просмотр поддерживает файлы до 20 МБ.")
+    return data
+
+
+def inspect_xml(data, schema):
     try:
         root, issues, details = schema.inspect(data)
         if len(data) > PORTAL_BYTES:
@@ -325,3 +338,7 @@ def open_xml(path: Path, schema: Schema):
     except etree.XMLSyntaxError as exc:
         raise ValueError(f"Нарушена структура XML. Проверьте строку {exc.lineno}.") from exc
     return root, issues, details
+
+
+def open_xml(path: Path, schema: Schema):
+    return inspect_xml(read_xml(path), schema)

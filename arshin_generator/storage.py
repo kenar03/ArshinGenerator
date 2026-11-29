@@ -32,7 +32,28 @@ def encode(value) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
+def decode(value, kind):
+    try:
+        data = json.loads(value)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return data if isinstance(data, kind) else None
+
+
 PORTAL_STATES = ("Сформирован", "Загружен", "Подготовлен к публикации", "Ошибка", "Опубликован")
+EXPORT_MODES = {"all": "Все протоколы", "ready_only": "Только готовые"}
+
+# SQLite stores the audit snapshots as JSON. Guard JSON queries against damaged individual rows.
+ITEM_DATA = "case when json_valid(i.data) then i.data else '{}' end"
+EXPORT_MODE = f"""
+case
+    when e.mode in ('all', 'ready_only') then e.mode
+    when json_array_length(case when json_valid(e.excluded) then e.excluded end) > 0
+        or exists (select 1 from export_items i where i.export_id = e.id
+                   and json_extract({ITEM_DATA}, '$.export_mode') = 'ready_only') then 'ready_only'
+    else ''
+end
+"""
 DDL = """
 create table if not exists settings (key text primary key, value text not null);
 create table if not exists registry_cache (
@@ -50,8 +71,10 @@ create table if not exists equipment (
 create table if not exists exports (
     id text primary key, created text not null, directory text not null,
     files text not null, schema_hash text not null, rules text not null,
-    excluded text not null, confirmer text not null, status text not null
+    excluded text not null, confirmer text not null, status text not null,
+    mode text not null default '', file_hashes text not null default '{}'
 );
+create index if not exists ix_exports_date on exports(julianday(created) desc, id desc);
 create table if not exists export_items (
     export_id text not null references exports(id), identity text not null,
     record_hash text not null, data text not null, primary key(export_id, identity)
@@ -69,6 +92,12 @@ class Storage:
         path.parent.mkdir(parents=True, exist_ok=True)
         with self.session() as db:
             db.executescript(DDL)
+            db.execute("begin immediate")
+            names = {column["name"] for column in db.execute("pragma table_info(exports)")}
+            if "mode" not in names:
+                db.execute("alter table exports add column mode text not null default ''")
+            if "file_hashes" not in names:
+                db.execute("alter table exports add column file_hashes text not null default '{}'")
 
     @contextmanager
     def session(self):
@@ -282,14 +311,45 @@ class Storage:
             self._audit(db, "Отзыв подтверждения средства поверки", [asdict(entry), reason])
 
     def seen(self, identities: list[tuple]) -> set[tuple]:
-        known = set()
-        with self.session() as db:
-            for identity in identities:
-                if db.execute("select 1 from export_items where identity=? limit 1", (encode(identity),)).fetchone():
-                    known.add(identity)
-        return known
+        return {identity for identity, _ in self.export_matches((identity, "") for identity in identities)}
 
-    def record_export(self, batch_id, directory, files, schema_hash, rules, excluded, confirmer, items):
+    def export_matches(self, records, *, rules="", schema_hash=""):
+        """Return the latest match and whether a matching XML record hash is known."""
+        keys = list(dict.fromkeys(records))
+        matches = {}
+        if not keys:
+            return matches
+        with self.session() as db:
+            # Each row uses five parameters. Keep below the older SQLite limit of 999.
+            for start in range(0, len(keys), 190):
+                batch = keys[start:start + 190]
+                parameters = []
+                for index, (identity, digest) in enumerate(batch):
+                    key = encode(identity)
+                    prefix = key[:-1]
+                    parameters.extend((index, key, prefix + ",", prefix + "-", digest))
+                values = ", ".join("(?,?,?,?,?)" for _ in batch)
+                rows = db.execute(f"""
+                    with wanted(n, key, lo, hi, digest) as (values {values}),
+                    matches as (
+                        select w.n, w.digest, i.export_id, i.record_hash
+                        from wanted w cross join export_items i indexed by ix_export_identity
+                        where i.identity = w.key
+                        union all
+                        select w.n, w.digest, i.export_id, i.record_hash
+                        from wanted w cross join export_items i indexed by ix_export_identity
+                        where i.identity >= w.lo and i.identity < w.hi
+                    )
+                    select m.n, max(strftime('%Y-%m-%dT%H:%M:%SZ', e.created)) as latest,
+                           max(m.digest <> '' and m.digest = m.record_hash
+                               and e.rules = ? and e.schema_hash = ?) as identical
+                    from matches m join exports e on e.id = m.export_id group by m.n
+                """, (*parameters, rules, schema_hash))
+                matches.update((batch[row["n"]], (row["latest"], bool(row["identical"]))) for row in rows)
+        return matches
+
+    def record_export(self, batch_id, directory, files, schema_hash, rules, excluded, confirmer, items,
+                      *, mode="", file_hashes=None):
         occurrences = Counter()
         records = []
         for identity, digest, data in items:
@@ -297,9 +357,11 @@ class Storage:
             key = identity if occurrences[identity] == 1 else (*identity, occurrences[identity])
             records.append((batch_id, encode(key), digest, encode(data)))
         with self.session() as db:
-            db.execute("insert into exports values (?,?,?,?,?,?,?,?,?)", (
+            db.execute("""insert into exports (id,created,directory,files,schema_hash,rules,excluded,
+                                               confirmer,status,mode,file_hashes)
+                          values (?,?,?,?,?,?,?,?,?,?,?)""", (
                 batch_id, now(), str(directory), encode(files), schema_hash, rules,
-                encode(excluded), confirmer, PORTAL_STATES[0]
+                encode(excluded), confirmer, PORTAL_STATES[0], mode, encode(file_hashes or {})
             ))
             db.executemany("insert into export_items values (?,?,?,?)", records)
             self._audit(db, "XML сформирован", [batch_id, files, excluded])
@@ -308,16 +370,111 @@ class Storage:
         with self.session() as db:
             return [dict(row) for row in db.execute("select * from exports order by created desc, id desc")]
 
+    def export_page(self, *, query="", first_day=None, end_day=None, status="", mode=None,
+                    offset=0, limit=100, cancelled=None):
+        where, parameters = [], {}
+        if first_day is not None:
+            where.append("julianday(e.created) >= julianday(:day_from)")
+            parameters["day_from"] = datetime.combine(first_day, datetime.min.time()).astimezone().isoformat()
+        if end_day is not None:
+            where.append("julianday(e.created) < julianday(:day_to)")
+            parameters["day_to"] = datetime.combine(end_day, datetime.min.time()).astimezone().isoformat()
+        if status:
+            where.append("e.status = :status")
+            parameters["status"] = status
+        if mode is not None:
+            where.append(f"({EXPORT_MODE}) = :mode")
+            parameters["mode"] = mode
+        if term := query.strip().casefold():
+            where.append(f"""(
+                instr(casefold(e.id), :term) > 0
+                or exists (select 1 from json_each(case when json_valid(e.files) then e.files else '[]' end) f
+                           where instr(casefold(f.value), :term) > 0)
+                or exists (select 1 from export_items i where i.export_id = e.id and (
+                    instr(casefold(json_extract({ITEM_DATA}, '$.protocol')), :term) > 0 or
+                    instr(casefold(file_name(json_extract({ITEM_DATA}, '$.source'))), :term) > 0 or
+                    instr(casefold(json_extract({ITEM_DATA}, '$.serial.serial')), :term) > 0 or
+                    instr(casefold(json_extract({ITEM_DATA}, '$.serial.raw')), :term) > 0 or
+                    instr(casefold(json_extract({ITEM_DATA}, '$.fields.type_number.value')), :term) > 0 or
+                    instr(casefold(json_extract({ITEM_DATA}, '$.fields.modification.value')), :term) > 0 or
+                    instr(casefold(json_extract(case when json_valid(i.identity) then i.identity end, '$[1]')), :term) > 0 or
+                    instr(casefold(json_extract(case when json_valid(i.identity) then i.identity end, '$[0]')), :term) > 0
+                ))
+            )""")
+            parameters["term"] = term
+        conditions = "where " + " and ".join(where) if where else ""
+        with self.session() as db:
+            if cancelled:
+                db.set_progress_handler(cancelled, 5000)
+            db.create_function("casefold", 1, lambda value: str(value).casefold() if value is not None else "")
+            db.create_function("file_name", 1, lambda value: str(value or "").replace("\\", "/").rsplit("/", 1)[-1])
+            page = db.execute(f"""
+                select e.id, e.created, e.directory, e.files, e.status, {EXPORT_MODE} as export_mode
+                from exports e {conditions}
+                order by julianday(e.created) desc, e.id desc limit :limit offset :offset
+            """, {**parameters, "limit": limit + 1, "offset": offset}).fetchall()
+            ids = [row["id"] for row in page[:limit]]
+            counts = {}
+            for start in range(0, len(ids), 190):
+                batch = ids[start:start + 190]
+                marks = ",".join("?" for _ in batch)
+                counts.update((row["export_id"], (row["instruments"], row["protocols"]))
+                              for row in db.execute(f"""
+                    with items as (
+                        select i.export_id, nullif(json_extract({ITEM_DATA}, '$.source'), '') as source
+                        from export_items i where i.export_id in ({marks})
+                    )
+                    select export_id, count(*) as instruments,
+                           case when count(*) = count(source) then count(distinct source) end as protocols
+                    from items group by export_id
+                """, batch))
+        result = []
+        for row in page[:limit]:
+            instruments, protocols = counts.get(row["id"], (None, None))
+            result.append(dict(row, instruments=instruments, protocols=protocols))
+        return result, len(page) > limit
+
+    def export_details(self, batch_id):
+        with self.session() as db:
+            row = db.execute(f"select e.*, {EXPORT_MODE} as export_mode from exports e where e.id = ?",
+                             (batch_id,)).fetchone()
+            return dict(row) if row else None
+
+    def export_instruments(self, batch_id):
+        fields = {
+            "protocol": "protocol", "source": "source", "reader": "reader", "reader_name": "reader_name",
+            "file": "file", "position": "position", "serial": "serial.serial",
+            "type_number": "fields.type_number.value", "day": "fields.verification_date.value",
+            "outcome": "fields.outcome.value",
+        }
+        columns = ", ".join(f"json_extract({ITEM_DATA}, '$.{path}') as {name}" for name, path in fields.items())
+        with self.session() as db:
+            return [dict(row) for row in db.execute(f"""
+                select i.identity, {columns} from export_items i where i.export_id = ?
+                order by file, position, identity
+            """, (batch_id,))]
+
+    def export_instrument(self, batch_id, identity):
+        with self.session() as db:
+            row = db.execute("select data from export_items where export_id = ? and identity = ?",
+                             (batch_id, identity)).fetchone()
+            return decode(row["data"], dict) if row else None
+
     def export_context(self, batch_id: str) -> dict:
         with self.session() as db:
             result = {}
             for row in db.execute("select data from export_items where export_id=?", (batch_id,)):
-                data = json.loads(row["data"])
-                key = (data["serial"]["serial"], data["fields"]["verification_date"]["value"],
-                       data["fields"]["type_number"]["value"])
-                if "position" in data:
-                    key = (data["file"], data["position"], *key)
-                result[key] = data["protocol"]
+                data = decode(row["data"], dict)
+                try:
+                    key = (data["serial"]["serial"], data["fields"]["verification_date"]["value"],
+                           data["fields"]["type_number"]["value"])
+                    if not all(isinstance(value, str) for value in key) or not isinstance(data["protocol"], str):
+                        continue
+                    if isinstance(data.get("position"), int) and isinstance(data.get("file"), str):
+                        key = (data["file"], data["position"], *key)
+                    result[key] = data["protocol"]
+                except (KeyError, TypeError):
+                    continue
             return result
 
     def change_status(self, batch_id: str, status: str, evidence: str, confirmer: str) -> None:

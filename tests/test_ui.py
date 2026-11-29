@@ -128,7 +128,7 @@ class InterfaceTests(unittest.TestCase):
         }
         main.recheck()
 
-    def test_control_protocol_repeat_export_without_warning(self):
+    def test_control_protocol_repeat_export_with_confirmation(self):
         with TemporaryDirectory() as directory:
             path = Path(directory)
             main = self.window(path)
@@ -208,11 +208,15 @@ class InterfaceTests(unittest.TestCase):
             viewer.close()
             repeated = path / "Повтор.xml"
             with patch.object(main, "choose_xml_path", return_value=repeated) as dialog, \
-                    patch("arshin_generator.ui.main.message") as prompt:
+                    patch("arshin_generator.ui.main.message") as prompt, \
+                    patch("arshin_generator.ui.main.confirm_repeat_export", return_value=True) as confirm:
                 main.export_btn.click()
                 self.wait_for_import(main)
                 prompt.assert_not_called()
                 dialog.assert_called_once()
+                confirm.assert_called_once()
+                [match] = confirm.call_args.args[1]
+                self.assertEqual((match.matched, match.total, match.identical), (25, 25, 25))
             self.assertEqual(repeated.read_bytes(), file.read_bytes())
             self.assertEqual(len(main.storage.history()), 2)
             main.close()
@@ -1400,6 +1404,11 @@ class InterfaceTests(unittest.TestCase):
             main = self.window(path)
             main.storage.record_export("batch", path, ["test.xml"], SCHEMA_HASH, "Тест", [], "Тест", [])
             history = HistoryDialog(main, main.storage, main.schema)
+            loop = QEventLoop()
+            history.task.finished.connect(loop.quit)
+            QTimer.singleShot(5000, loop.quit)
+            loop.exec()
+            self.assertIsNone(history.task)
             confirm = next(widget for widget in history.findChildren(QPushButton)
                            if widget.text() == "Подтвердить статус в кабинете")
 
@@ -1415,7 +1424,7 @@ class InterfaceTests(unittest.TestCase):
             with patch.object(Form, "exec", new=submit):
                 confirm.click()
             self.assertEqual(main.storage.history()[0]["status"], "Загружен")
-            history.close()
+            history.done(QDialog.DialogCode.Accepted)
 
     def test_import_audit_failure_keeps_queue_and_database_consistent(self):
         with TemporaryDirectory() as directory:
@@ -1696,7 +1705,8 @@ class InterfaceTests(unittest.TestCase):
             main.storage.set_setting("output_folder", str(manual))
             with patch.object(main, "choose_xml_path") as single_dialog, \
                     patch.object(QFileDialog, "getExistingDirectory") as folder_dialog, \
-                    patch("arshin_generator.ui.main.message") as prompt:
+                    patch("arshin_generator.ui.main.message") as prompt, \
+                    patch("arshin_generator.ui.main.confirm_repeat_export", return_value=True) as confirm:
                 main.export_btn.click()
                 self.wait_for_import(main)
                 main.export_btn.click()
@@ -1704,6 +1714,7 @@ class InterfaceTests(unittest.TestCase):
                 single_dialog.assert_not_called()
                 folder_dialog.assert_not_called()
                 prompt.assert_not_called()
+                confirm.assert_called_once()
             for number in (2, 3):
                 xml = path / f"СИ-Экспорт_ТЕСТ-1_{number}.xml"
                 root, issues, _ = open_xml(xml, main.schema)

@@ -221,6 +221,7 @@ class PartialExportTests(unittest.TestCase):
                 return destination
 
             with patch("arshin_generator.ui.main.confirm_export_plan", return_value=True), \
+                    patch("arshin_generator.ui.main.confirm_repeat_export", return_value=True), \
                     patch.object(main, "choose_xml_path", side_effect=expire_in_dialog):
                 main.export_ready_action.trigger()
                 self.wait(main)
@@ -271,9 +272,12 @@ class PartialExportTests(unittest.TestCase):
                 self.assertTrue(main.export_ready_action.isEnabled())
                 output = self.root / f"{expected}.xml"
                 with patch.object(main, "choose_xml_path", return_value=output), \
-                        patch("arshin_generator.ui.main.confirm_export_plan", return_value=True):
+                        patch("arshin_generator.ui.main.confirm_export_plan", return_value=True), \
+                        patch("arshin_generator.ui.main.confirm_repeat_export", return_value=True) as confirm:
                     main.export_ready_action.trigger()
                     self.wait(main)
+                    [match] = confirm.call_args.args[1]
+                    self.assertEqual(match.source, other if other_ready else rtd.path)
                 self.assertEqual(self.serials(output, main), [expected])
                 entry = next(row for row in main.storage.history() if output.name in json.loads(row["files"]))
                 self.assertEqual(list(main.storage.export_context(entry["id"]).values()),
