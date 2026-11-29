@@ -1,12 +1,11 @@
 from datetime import date, timedelta
 import logging
 from pathlib import Path
-import sqlite3
 
-from PySide6.QtCore import QDate, QSignalBlocker, QTimer, Qt, QUrl
+from PySide6.QtCore import QDate, QModelIndex, Signal, QSignalBlocker, QTimer, Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QComboBox, QDateEdit, QDialog, QFileDialog, QHBoxLayout, QLineEdit, QPlainTextEdit, QSplitter,
+    QComboBox, QDateEdit, QHBoxLayout, QLineEdit, QPlainTextEdit, QSplitter,
     QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -15,8 +14,9 @@ from ..domain import OUTCOMES
 from ..registry import CATEGORIES, iso_date
 from ..storage import EXPORT_MODES, decode
 from ..validation import LABELS
-from .common import apply_dialog_icon, button, display, export_time, fit_window, label, message, selected, table
+from .common import TableModel, button, display, export_time, fit_window, label, message, selected, table
 from .file_tasks import FileTask
+from .pages import Page, PageStack, on_enter
 
 PAGE_SIZE = 100
 UNKNOWN_MODE = "Режим не указан"
@@ -59,14 +59,49 @@ def combo(name, choices):
     return widget
 
 
-class HistoryDialog(QDialog):
+class HistoryModel(TableModel):
+    @staticmethod
+    def alignment(column):
+        return Qt.AlignmentFlag.AlignCenter if column < 5 else Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+
+    def headerData(self, section, orientation, role):
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.TextAlignmentRole:
+            return self.alignment(section)
+        return super().headerData(section, orientation, role)
+
+    def data(self, index, role):
+        if index.isValid() and role == Qt.ItemDataRole.TextAlignmentRole:
+            return self.alignment(index.column())
+        return super().data(index, role)
+
+    def insert(self, position, rows):
+        if rows:
+            self.beginInsertRows(QModelIndex(), position, position + len(rows) - 1)
+            self.rows[position:position] = rows
+            self.endInsertRows()
+
+    def insert_export(self, item, has_more):
+        record = item[0]
+        key = record["sort_date"], record["id"]
+        for pos, (other, _) in enumerate(self.rows):
+            if other["id"] == record["id"]:
+                return
+            if (other["sort_date"], other["id"]) < key:
+                self.insert(pos, [item])
+                return
+        if not has_more:
+            self.insert(len(self.rows), [item])
+
+
+class HistoryPage(Page):
     def __init__(self, parent, storage, schema):
         super().__init__(parent)
-        apply_dialog_icon(self)
         self.setWindowTitle("История экспорта")
         fit_window(self, 1010, 595)
         self.storage, self.schema = storage, schema
-        self.offset = 0
+        self.has_more = False
+        self.watermark = 0
+        self.closed = False
         self.generation = 0
         self.task = None
         self.timer = QTimer(self, singleShot=True, interval=220)
@@ -74,7 +109,6 @@ class HistoryDialog(QDialog):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 16, 18, 16)
-        layout.addWidget(label("История экспорта", "heading"))
         self.search = QLineEdit()
         self.search.setAccessibleName("Поиск по истории экспорта")
         self.search.setPlaceholderText("Номер протокола, заводской номер, тип СИ, имя файла или номер пакета…")
@@ -111,35 +145,29 @@ class HistoryDialog(QDialog):
 
         self.table, self.model = table(
             ("Дата и время", "Протоколов", "Приборов", "XML", "Режим", "Папка сохранения"),
-            (147, 91, 79, 51, 128),
+            (147, 100, 90, 51, 128), model_class=HistoryModel,
         )
         layout.addWidget(self.table, 1)
-        navigation = QHBoxLayout()
         self.page_notice = label("")
-        navigation.addWidget(self.page_notice, 1)
-        self.previous_btn = button("Назад", lambda: self.turn_page(-PAGE_SIZE))
-        self.next_btn = button("Далее", lambda: self.turn_page(PAGE_SIZE))
-        navigation.addWidget(self.previous_btn)
-        navigation.addWidget(self.next_btn)
-        layout.addLayout(navigation)
-
+        layout.addWidget(self.page_notice)
         row = QHBoxLayout()
-        self.details_btn = button("Подробности", self.details, primary=True)
         self.xml_btn = button("Открыть XML", self.open)
         self.folder_btn = button("Открыть папку", self.open_folder)
-        for widget in (self.details_btn, self.xml_btn, self.folder_btn):
-            row.addWidget(widget)
+        row.addWidget(self.xml_btn)
+        row.addWidget(self.folder_btn)
         row.addStretch()
-        row.addWidget(button("Резервная копия базы", self.backup))
-        row.addWidget(button("Закрыть", self.accept))
         layout.addLayout(row)
+        self.table.verticalScrollBar().valueChanged.connect(self.near_end)
+        on_enter(self.table, self.details)
         self.search.textChanged.connect(self.filters_changed)
         self.table.doubleClicked.connect(self.details)
         self.table.selectionModel().currentChanged.connect(self.update_actions)
         self.refresh()
 
     def filters_changed(self, *_):
-        self.offset = 0
+        self.has_more = False
+        self.model.update([])
+        self.update_actions()
         self.generation += 1
         self.date_range.setVisible(self.period_filter.currentData() == "range")
         if self.task is not None:
@@ -155,18 +183,21 @@ class HistoryDialog(QDialog):
                     widget.setCurrentIndex(0)
         self.filters_changed()
 
-    def turn_page(self, step):
-        self.offset = max(0, self.offset + step)
-        self.refresh()
+    def near_end(self, value):
+        bar = self.table.verticalScrollBar()
+        if self.has_more and self.task is None and value >= bar.maximum() - 3:
+            self.load_page()
 
     def refresh(self):
         self.generation += 1
         self.timer.stop()
-        self.load_page()
-
-    def load_page(self):
         if self.task is not None:
             self.task.requestInterruption()
+        else:
+            self.load_page(newest=True)
+
+    def load_page(self, newest=False):
+        if self.closed or self.task is not None:
             return
         period = self.period_filter.currentData()
         today = date.today()
@@ -176,80 +207,113 @@ class HistoryDialog(QDialog):
         elif period:
             first = {"today": today, "week": today - timedelta(days=6), "month": today.replace(day=1)}[period]
             last = today
-        self.previous_btn.setEnabled(False)
-        self.next_btn.setEnabled(False)
-        self.model.update([])
         self.update_actions()
+        self.page_notice.setVisible(not self.model.rows)
         if first and last < first:
             self.page_notice.setText("Начальная дата должна быть раньше конечной или совпадать с ней.")
             return
         self.page_notice.setText("Читаем историю…")
         options = dict(query=self.search.text(), first_day=first, end_day=last + timedelta(days=1) if last else None,
-                       mode=self.mode_filter.currentData(), offset=self.offset, limit=PAGE_SIZE)
+                       mode=self.mode_filter.currentData(), limit=PAGE_SIZE)
+        if self.model.rows:
+            if newest:
+                options["since_rowid"] = self.watermark
+            else:
+                anchor = self.model.rows[-1][0]
+                options["before"] = (anchor["created"], anchor["id"])
         task = self.task = FileTask(lambda cancelled: self.storage.export_page(**options, cancelled=cancelled), self)
+        task.prepend = newest and bool(self.model.rows)
         task.generation = self.generation
         task.finished.connect(self.page_loaded)
         task.start()
 
     def page_loaded(self):
-        task, self.task = self.task, None
+        task = self.task
         if task is None:
             return
         task.deleteLater()
         if task.generation != self.generation:
+            self.task = None
             if not self.timer.isActive():
-                self.load_page()
+                self.load_page(newest=True)
             return
         if task.error:
+            self.task = None
+            self.page_notice.show()
+            self.has_more = False
             logging.error("Не удалось прочитать историю экспорта", exc_info=task.error)
             self.page_notice.setText("Не удалось прочитать историю экспорта.")
             return
         rows, has_next = task.value
-        if not rows and self.offset:
-            self.turn_page(-PAGE_SIZE)
-            return
-        self.model.update([
-            (row, (export_time(row["created"]), row["protocols"], row["instruments"], len(files) if files is not None else None,
-                   EXPORT_MODES.get(row["export_mode"], UNKNOWN_MODE), row["status"], row["directory"]))
+        first_load = not self.model.rows
+        items = [
+            (row, (export_time(row["created"]), row["protocols"], row["instruments"],
+                   len(files) if files is not None else None, EXPORT_MODES.get(row["export_mode"], UNKNOWN_MODE),
+                   row["directory"]))
             for row in rows for files in [xml_names(row["files"])]
-        ])
-        self.previous_btn.setEnabled(bool(self.offset))
-        self.next_btn.setEnabled(has_next)
-        if rows:
-            self.table.selectRow(0)
-            self.page_notice.setText(f"Пакеты {self.offset + 1}–{self.offset + len(rows)}")
+        ]
+        if task.prepend:
+            # Несколько выгрузок за секунду могут попасть внутрь уже показанного списка.
+            for item in items:
+                self.model.insert_export(item, self.has_more)
+            if rows:
+                self.watermark = rows[-1]["sequence"]
+        else:
+            self.model.insert(len(self.model.rows), items)
+            self.has_more = has_next
+            if first_load and rows:
+                self.watermark = rows[0]["watermark"]
+        if self.model.rows:
+            if first_load:
+                self.table.selectRow(0)
+            self.page_notice.clear()
+            self.page_notice.hide()
         else:
             if self.search.text().strip() or any(w.currentIndex() for w in (self.period_filter, self.mode_filter)):
                 self.page_notice.setText("По заданным условиям ничего не найдено. Измените поиск или фильтры.")
             else:
                 self.page_notice.setText("История пуста. После формирования XML здесь появятся записи о выгрузках.")
         self.update_actions()
+        self.task = None
+        if task.prepend and has_next:
+            self.load_page(newest=True)
+        else:
+            self.fill_viewport()
+
+    def fill_viewport(self):
+        if self.isVisible() and self.has_more and not self.table.verticalScrollBar().maximum():
+            self.near_end(0)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self, self.fill_viewport)
 
     def update_actions(self, *_):
         row = selected(self.table)
-        self.details_btn.setEnabled(row is not None)
         self.folder_btn.setEnabled(bool(row and folder_path(row)))
         self.xml_btn.setEnabled(bool(row and folder_path(row) and xml_names(row["files"])))
 
-    def done(self, result):
+    def shutdown(self):
+        self.closed = True
         self.timer.stop()
         if self.task is not None:
             task, self.task = self.task, None
             task.requestInterruption()
             task.wait()
             task.deleteLater()
-        super().done(result)
 
     def details(self, *_):
         if row := selected(self.table):
-            dialog = ExportDetailsDialog(self, self.storage, row)
-            dialog.exec()
-            dialog.deleteLater()
+            details = ExportDetailsPage(self, self.storage, row)
+            details.xml_requested.connect(lambda: self.open_row(row))
+            self.open_page.emit(details)
 
-    def open(self, *_):
-        from .dialogs import XmlDialog
+    def open(self):
+        self.open_row(selected(self.table))
 
-        row = selected(self.table)
+    def open_row(self, row):
+        from .dialogs import XmlPage
+
         if not row or not (folder := folder_path(row)):
             return
         paths = [folder / name for name in xml_names(row["files"]) or []
@@ -261,9 +325,7 @@ class HistoryDialog(QDialog):
         details = self.storage.export_details(row["id"])
         hashes = decode(details["file_hashes"], dict) if details else None
         context = self.storage.export_context(row["id"]) if hashes else {}
-        dialog = XmlDialog(self, paths, self.schema, context, file_hashes=hashes or {})
-        dialog.exec()
-        dialog.deleteLater()
+        self.open_page.emit(XmlPage(self, paths, self.schema, context, file_hashes=hashes or {}))
 
     def open_folder(self):
         row = selected(self.table)
@@ -275,16 +337,18 @@ class HistoryDialog(QDialog):
                 pass
             message(self, "Открыть папку", "Папка сохранения отсутствует или недоступна.", error=True)
 
-    def backup(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Сохранить резервную копию", "arshin-backup.sqlite3",
-                                              "Резервная копия SQLite (*.sqlite3)")
-        if path:
-            try:
-                self.storage.backup(Path(path))
-            except (ValueError, OSError, sqlite3.Error) as exc:
-                message(self, "Резервная копия", str(exc), error=True)
-            else:
-                message(self, "Резервная копия", "Резервная копия создана.")
+
+class HistoryWindow(PageStack):
+    def __init__(self, storage, schema):
+        super().__init__()
+        self.history = HistoryPage(self, storage, schema)
+        self.add_root(self.history)
+        self.setWindowTitle(self.history.windowTitle())
+        fit_window(self, 1010, 595)
+
+    def closeEvent(self, event):
+        self.history.shutdown()
+        super().closeEvent(event)
 
 
 def package_text(row, instruments):
@@ -325,10 +389,11 @@ def package_text(row, instruments):
     return "\n".join(lines)
 
 
-class ExportDetailsDialog(QDialog):
+class ExportDetailsPage(Page):
+    xml_requested = Signal()
+
     def __init__(self, parent, storage, summary):
         super().__init__(parent)
-        apply_dialog_icon(self)
         self.setWindowTitle("Подробности выгрузки")
         fit_window(self, 900, 640)
         self.storage = storage
@@ -359,7 +424,13 @@ class ExportDetailsDialog(QDialog):
         split.setSizes([220, 320])
         tabs.addTab(split, "Приборы")
         layout.addWidget(tabs, 1)
-        layout.addWidget(button("Закрыть", self.accept), alignment=Qt.AlignmentFlag.AlignRight)
+        actions = QHBoxLayout()
+        open_xml = button("Открыть XML", self.xml_requested.emit)
+        open_xml.setEnabled(bool(folder_path(summary) and xml_names(summary["files"])))
+        actions.addWidget(open_xml)
+        actions.addStretch()
+        actions.addWidget(button("Назад", self.back.emit))
+        layout.addLayout(actions)
         self.instruments.selectionModel().currentChanged.connect(self.show_instrument)
         if instruments:
             self.instruments.selectRow(0)

@@ -171,7 +171,7 @@ class ComDiagnosticsTests(unittest.TestCase):
         self.assertIn("регистрацией или установкой", user_message("запуск COM", CO_E_CLASSSTRING))
         self.assertIn("не зарегистрирован", user_message("запуск COM", -2147221164))
         self.assertIn("не запускается", user_message("запуск COM", CO_E_SERVER_EXEC_FAILURE))
-        self.assertIn("вероятно, не установлен", user_message("запуск COM", None, registered=False))
+        self.assertIn("Проверьте установку", user_message("запуск COM", None, registered=False))
         self.assertIn("занят и не запустил", user_message("запуск COM", RPC_E_CALL_REJECTED, registered=True))
         self.assertIn("не открыл книгу", user_message("открытие книги", None))
         self.assertIn("занят и не открыл книгу", user_message("открытие книги", -2147417846))
@@ -225,6 +225,7 @@ class ComDiagnosticsTests(unittest.TestCase):
         fake_key = Mock()
         with patch("arshin_generator.excel_pdf.winreg") as winreg:
             winreg.HKEY_CLASSES_ROOT = "HKCR"
+            winreg.KEY_WOW64_64KEY = 4
             winreg.KEY_READ = 1
             winreg.KEY_WOW64_32KEY = 2
             winreg.OpenKey.return_value.__enter__.return_value = fake_key
@@ -237,6 +238,7 @@ class ComDiagnosticsTests(unittest.TestCase):
 
         with patch("arshin_generator.excel_pdf.winreg") as winreg:
             winreg.HKEY_CLASSES_ROOT = "HKCR"
+            winreg.KEY_WOW64_64KEY = 4
             winreg.KEY_READ = 1
             winreg.KEY_WOW64_32KEY = 2
             winreg.OpenKey.side_effect = OSError()

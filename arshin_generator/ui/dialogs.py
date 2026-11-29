@@ -5,14 +5,14 @@ from lxml import etree
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFontDatabase, QTextCursor
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QHBoxLayout, QLineEdit, QPlainTextEdit, QTabWidget, QTreeWidget,
+    QComboBox, QHBoxLayout, QLineEdit, QPlainTextEdit, QTabWidget, QTreeWidget,
     QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ..arshin import NS, inspect_xml, open_xml, read_xml
 from ..registry import CATEGORIES
-from .common import apply_dialog_icon, button, fit_window, label, message, selected, table
-from .export_history import HistoryDialog
+from .common import button, fit_window, label, message, selected, table
+from .pages import Page
 
 TAGS = {
     "application": "Пакет поверок", "result": "Результат поверки", "miInfo": "Сведения о СИ",
@@ -57,10 +57,9 @@ def tree_items(element, parent):
             tree_items(child, node)
 
 
-class XmlDialog(QDialog):
+class XmlPage(Page):
     def __init__(self, parent, paths, schema, protocols=None, *, file_hashes=None):
         super().__init__(parent)
-        apply_dialog_icon(self)
         self.setWindowTitle("Просмотр и проверка XML")
         fit_window(self, 930, 650)
         self.schema = schema
@@ -121,7 +120,7 @@ class XmlDialog(QDialog):
         details.toggled.connect(self.toggle_technical)
         actions.addWidget(details)
         actions.addStretch()
-        actions.addWidget(button("Закрыть", self.accept))
+        actions.addWidget(button("Назад", self.back.emit) if parent is not None else button("Закрыть", self.close))
         layout.addLayout(actions)
         self.results.selectionModel().currentChanged.connect(self.card)
         self.search.textChanged.connect(self.filter)

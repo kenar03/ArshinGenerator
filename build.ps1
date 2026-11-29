@@ -36,6 +36,7 @@ try {
     & $Python -m PyInstaller --noconfirm --clean --windowed --onedir --name SI-Export `
         --paths $root --workpath $work --distpath $dist --specpath $work `
         --icon $appIcon --version-file $versionResource `
+        --add-data "$root/arshin_generator/assets/tab-close.svg:arshin_generator/assets" `
         --add-data "${appIcon}:arshin_generator/assets" `
         --add-data "$root/arshin_generator/schemas/import.2020-06-19.xsd:arshin_generator/schemas" `
         --exclude-module numpy --exclude-module pandas --exclude-module matplotlib `

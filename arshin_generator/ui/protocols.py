@@ -5,7 +5,7 @@ from getpass import getuser
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLineEdit, QScrollArea, QSizePolicy,
+    QComboBox, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLineEdit, QScrollArea, QSizePolicy,
     QVBoxLayout, QWidget,
 )
 from shiboken6 import isValid
@@ -15,9 +15,10 @@ from ..confirmations import YEAR_SCOPE, individual_key, manufacture_year, protoc
 from ..domain import READY, RECHECK, UNVERIFIED
 from ..registry import CATEGORIES, iso_date
 from ..source_files import SOURCE_MESSAGES, observe, source_issue
-from .common import apply_dialog_icon, button, display, fit_window, label, message, table
+from .common import button, display, fit_window, label, message, table
 from .dialogs import TAGS, field_text
 from .file_tasks import FileTask
+from .pages import Page
 
 SERIES_NUMBER = re.compile(r"([0-9]+)([A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9]*)?")
 SERIAL_PREVIEW_COUNT = 3
@@ -113,10 +114,9 @@ def compact_table(box, headers, rows):
     return model
 
 
-class ProtocolDialog(QDialog):
+class ProtocolPage(Page):
     def __init__(self, window, protocol=None):
         super().__init__(window)
-        apply_dialog_icon(self)
         self.window = window
         self.workspace = window.workspace
         self.open_task = None
@@ -145,7 +145,7 @@ class ProtocolDialog(QDialog):
         row.addStretch()
         self.open_excel_btn = button("Открыть в Excel", self.open_excel)
         row.addWidget(self.open_excel_btn)
-        row.addWidget(button("Закрыть", self.accept))
+        row.addWidget(button("Назад", self.go_back))
         layout.addLayout(row)
         self.selector.currentIndexChanged.connect(self.refresh)
         window.checked.connect(self.refresh)
@@ -178,15 +178,9 @@ class ProtocolDialog(QDialog):
         message(self, "Исходный протокол", "Не удалось открыть исходный протокол. Проверьте, существует ли файл.",
                 error=True)
 
-    def done(self, result):
+    def go_back(self):
         if self.open_task is None:
-            super().done(result)
-
-    def closeEvent(self, event):
-        if self.open_task is None:
-            super().closeEvent(event)
-        else:
-            event.ignore()
+            self.back.emit()
 
     def refresh(self):
         path = self.selector.currentData()

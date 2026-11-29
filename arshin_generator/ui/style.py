@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from PySide6.QtGui import QColor, QPalette
 
 INK = "#26313c"
@@ -22,17 +24,20 @@ SUCCESS = "#2c5069"
 WARNING = "#755619"
 ERROR_TEXT = "#9c2a31"
 
+TAB_CLOSE = (Path(__file__).resolve().parents[1] / "assets" / "tab-close.svg").as_posix()
+
 STYLE = f"""
 QWidget {{ font: 10pt "Segoe UI"; }}
 QMainWindow, QDialog, QScrollArea {{ background: {CANVAS}; color: {INK}; }}
 QScrollArea {{ border: 1px solid {BORDER}; }}
 QLabel#heading {{ color: {INK}; font-size: 12pt; font-weight: 600; }}
 QLabel#muted {{ color: {MUTED}; }}
-QLabel#workTitle {{ color: {INK}; font-size: 16pt; font-weight: 600; }}
+QFrame#tabLine {{ background: {BORDER}; }}
+QPushButton:checked {{ background: {SELECTION}; border-color: {FOCUS}; }}
 
 QPushButton, QToolButton {{
     color: {INK}; background: {SURFACE}; border: 1px solid {BORDER};
-    border-radius: 2px; padding: 5px 10px; min-height: 18px;
+    border-radius: 2px; padding: 5px 10px; min-height: 1.4em;
 }}
 QPushButton:hover, QToolButton:hover {{
     background: {HOVER}; border-color: {FOCUS};
@@ -48,17 +53,22 @@ QPushButton#primary:focus, QToolButton#primary:focus {{ border-color: {SURFACE};
 QToolButton#primary {{ padding-right: 21px; }}
 QToolButton#primary::menu-button {{ width: 16px; border-left: 1px solid #6d87a2; }}
 QToolButton#primary::menu-arrow {{ width: 8px; height: 6px; }}
-QToolButton#pdfAction {{
+QToolButton#pdfAction, QToolButton#pdfMenu {{
     color: {SURFACE}; background: {PDF_ACCENT}; border-color: {PDF_ACCENT}; font-weight: 600;
-    padding-right: 21px;
 }}
-QToolButton#pdfAction:hover {{ background: {PDF_HOVER}; }}
-QToolButton#pdfAction:pressed {{ background: {PDF_PRESSED}; }}
-QToolButton#pdfAction::menu-button {{ width: 16px; border-left: 1px solid #60927d; }}
-QToolButton#pdfAction::menu-arrow {{ width: 8px; height: 6px; }}
-QPushButton:disabled, QToolButton:disabled, QPushButton#primary:disabled, QToolButton#primary:disabled, QToolButton#pdfAction:disabled {{
+QToolButton#pdfAction {{ border-top-right-radius: 0; border-bottom-right-radius: 0; }}
+QToolButton#pdfMenu {{ border-left: 1px solid #60927d; border-top-left-radius: 0; border-bottom-left-radius: 0;
+    padding: 5px 2px; }}
+QToolButton#pdfMenu::menu-indicator {{ image: none; }}
+QToolButton#pdfAction:hover, QToolButton#pdfMenu:hover {{ background: {PDF_HOVER}; }}
+QToolButton#pdfAction:pressed, QToolButton#pdfMenu:pressed {{ background: {PDF_PRESSED}; }}
+QPushButton:disabled, QToolButton:disabled, QPushButton#primary:disabled, QToolButton#primary:disabled,
+QToolButton#pdfAction:disabled, QToolButton#pdfMenu:disabled {{
     color: {DISABLED_INK}; background: {DISABLED_SURFACE}; border-color: {BORDER};
 }}
+QTabBar QToolButton {{ padding: 0; min-height: 0; }}
+QTabBar::close-button {{ image: url("{TAB_CLOSE}"); width: 16px; height: 16px; border-radius: 2px; }}
+QTabBar::close-button:hover {{ background: {SURFACE}; }}
 QProgressBar {{ border: 1px solid {BORDER}; background: {HEADER}; border-radius: 2px; min-height: 7px; max-height: 7px; }}
 QProgressBar::chunk {{ background: {PDF_ACCENT}; }}
 

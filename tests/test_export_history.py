@@ -28,14 +28,15 @@ from arshin_generator.domain import READY, Datum, Instrument, Protocol, Result
 from arshin_generator.export_plan import ExportPlan, ExportSource
 from arshin_generator.registry import lookup_key
 from arshin_generator.storage import Storage
-from arshin_generator.ui.export_history import ExportDetailsDialog, HistoryDialog
+from arshin_generator.ui.export_history import ExportDetailsPage, HistoryPage
 from arshin_generator.ui import export_history
-from arshin_generator.ui.dialogs import XmlDialog
+from arshin_generator.ui.dialogs import XmlPage
 from arshin_generator.ui.style import apply_theme
 from arshin_generator.validation import RULES
 from tests import test_workspaces
 from tests.other_reader import OtherReader, write_other_book
 from tests.test_public_registry import registry_http
+from tests.qt_environment import application
 from tests.test_workflow import fixture
 
 
@@ -352,11 +353,11 @@ class RepeatPlanTests(unittest.TestCase):
         self.assertNotEqual(partial.approval_key(packets), key)
 
 
-class HistoryDialogTests(unittest.TestCase):
+class HistoryPageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        cls.app = QApplication.instance() or QApplication([])
+        cls.app = application()
         apply_theme(cls.app)
 
     def setUp(self):
@@ -368,9 +369,9 @@ class HistoryDialogTests(unittest.TestCase):
         self.addCleanup(self.parent.deleteLater)
 
     def dialog(self):
-        dialog = HistoryDialog(self.parent, self.storage, Schema())
+        dialog = HistoryPage(self.parent, self.storage, Schema())
         dialog.timer.setInterval(10)
-        self.addCleanup(lambda: dialog.done(QDialog.DialogCode.Accepted))
+        self.addCleanup(dialog.shutdown)
         return dialog
 
     def wait_history(self, dialog):
@@ -422,19 +423,20 @@ class HistoryDialogTests(unittest.TestCase):
             self.assertFalse(hasattr(dialog, "status_filter"))
             self.assertFalse(hasattr(dialog, "status_btn"))
             self.assertEqual([row[0]["id"] for row in dialog.model.rows], ["e", "d"])
-            self.assertEqual(dialog.page_notice.text(), "Пакеты 1–2")
-            self.assertTrue(dialog.next_btn.isEnabled())
-            self.assertFalse(dialog.previous_btn.isEnabled())
-            dialog.next_btn.click()
-            self.wait_history(dialog)
-            self.assertEqual([row[0]["id"] for row in dialog.model.rows], ["c", "b"])
-            dialog.next_btn.click()
-            self.wait_history(dialog)
-            self.assertEqual([row[0]["id"] for row in dialog.model.rows], ["a"])
-            self.assertFalse(dialog.next_btn.isEnabled())
-            dialog.previous_btn.click()
-            self.wait_history(dialog)
-            self.assertEqual([row[0]["id"] for row in dialog.model.rows], ["c", "b"])
+            self.assertTrue(dialog.page_notice.isHidden())
+            dialog.table.setFixedHeight(65)
+            self.parent.show()
+            dialog.show()
+            self.app.processEvents()
+            bar = dialog.table.verticalScrollBar()
+            for expected in (["e", "d", "c", "b"], ["e", "d", "c", "b", "a"]):
+                bar.setValue(bar.maximum())
+                pos = bar.value()
+                self.wait_history(dialog)
+                self.assertEqual([row[0]["id"] for row in dialog.model.rows], expected)
+                self.assertEqual(dialog.table.currentIndex().row(), 0)
+                self.assertEqual(bar.value(), pos)
+            self.assertFalse(dialog.has_more)
 
             dialog.search.setText("004B6")
             self.wait_history(dialog)
@@ -488,7 +490,7 @@ class HistoryDialogTests(unittest.TestCase):
                                      "reason": "нет владельца", "instruments": 3}],
                                    "Тест", items, mode="ready_only")
         rows, _ = self.storage.export_page()
-        details = ExportDetailsDialog(self.parent, self.storage, rows[0])
+        details = ExportDetailsPage(self.parent, self.storage, rows[0])
         package = details.package.toPlainText()
         self.assertIn("Пакет batch", package)
         self.assertIn("Только готовые", package)
@@ -516,7 +518,7 @@ class HistoryDialogTests(unittest.TestCase):
         self.assertIn("Средства поверки", joined)
         self.assertIn("Термометр ПТСВ-1-2", joined)
         self.assertIn("3342", joined)
-        details.done(QDialog.DialogCode.Accepted)
+        details.close()
 
     def test_history_readable_without_source_files_and_actions_disabled(self):
         missing = self.root / "недоступная папка"
@@ -527,13 +529,13 @@ class HistoryDialogTests(unittest.TestCase):
         self.assertEqual(len(dialog.model.rows), 1)
         self.assertTrue(dialog.folder_btn.isEnabled())
         self.assertTrue(dialog.xml_btn.isEnabled())
-        self.assertTrue(dialog.details_btn.isEnabled())
+        self.assertTrue(dialog.table.currentIndex().isValid())
         labels = [button.text() for button in dialog.findChildren(QPushButton)]
         self.assertNotIn("Подтвердить статус в кабинете", labels)
-        details = ExportDetailsDialog(dialog, self.storage, dialog.model.rows[0][0])
+        details = ExportDetailsPage(dialog, self.storage, dialog.model.rows[0][0])
         self.assertIn("Папка сохранения: " + str(missing), details.package.toPlainText())
         self.assertNotIn("Статус:", details.package.toPlainText())
-        details.done(QDialog.DialogCode.Accepted)
+        details.close()
         with patch("arshin_generator.ui.export_history.message") as prompt:
             dialog.folder_btn.click()
             prompt.assert_called_once()
@@ -560,34 +562,29 @@ class HistoryDialogTests(unittest.TestCase):
 
         opened = []
 
-        def fake_exec(viewer):
-            opened.append(viewer)
-            return QDialog.DialogCode.Accepted
-
-        with patch.object(XmlDialog, "exec", new=fake_exec):
-            dialog.xml_btn.click()
+        dialog.open_page.connect(opened.append)
+        dialog.xml_btn.click()
         [viewer] = opened
         self.assertEqual(viewer.provenance.text(), "Контрольная сумма совпадает с сохранённой при выгрузке.")
         self.assertEqual(viewer.model.rowCount(), 1)
         viewer.card()
         texts = [viewer.tree.topLevelItem(0).text(0)] if viewer.tree.topLevelItemCount() else []
         self.assertEqual(texts, ["Исходный протокол"])
-        viewer.done(QDialog.DialogCode.Accepted)
+        viewer.close()
 
         # Изменённый файл помечается как отличающийся от сохранённой выгрузки.
         (folder / "П-77.xml").write_bytes(payload + b"changed")
         opened.clear()
-        with patch.object(XmlDialog, "exec", new=fake_exec):
-            dialog.xml_btn.click()
+        dialog.xml_btn.click()
         self.assertEqual(opened[0].provenance.text(),
                          "Файл отличается от сохранённого при этой выгрузке. Открыта текущая версия файла.")
-        opened[0].done(QDialog.DialogCode.Accepted)
+        opened[0].close()
 
         # Папка открывается только по кнопке.
         with patch.object(QDesktopServices, "openUrl", return_value=True) as launch:
             dialog.folder_btn.click()
             self.assertEqual(launch.call_args.args[0], QUrl.fromLocalFile(str(folder)))
-        dialog.done(QDialog.DialogCode.Accepted)
+        dialog.close()
 
     def test_legacy_row_without_file_hashes_opens_xml_with_notice(self):
         folder = self.root / "старый экспорт"
@@ -600,12 +597,11 @@ class HistoryDialogTests(unittest.TestCase):
         dialog = self.dialog()
         self.wait_history(dialog)
         opened = []
-        with patch.object(XmlDialog, "exec", new=lambda viewer: opened.append(viewer) or
-                             QDialog.DialogCode.Accepted):
-            dialog.xml_btn.click()
+        dialog.open_page.connect(opened.append)
+        dialog.xml_btn.click()
         self.assertEqual(opened[0].provenance.text(),
                          "Открыт файл по сохранённому пути. Контрольная сумма этой выгрузки отсутствует.")
-        opened[0].done(QDialog.DialogCode.Accepted)
+        opened[0].close()
 
 
 class RepeatExportTests(unittest.TestCase):
@@ -818,8 +814,8 @@ class RepeatExportTests(unittest.TestCase):
         details = self.storage.export_instruments(row["id"])
         self.assertEqual({item["reader_name"] for item in details}, {"ТСП/ТСМ", "Другой тип"})
         parent = QDialog()
-        dialog = ExportDetailsDialog(parent, self.storage, self.storage.export_page()[0][0])
+        dialog = ExportDetailsPage(parent, self.storage, self.storage.export_page()[0][0])
         self.assertIn("Другой тип", dialog.package.toPlainText())
-        dialog.done(QDialog.DialogCode.Accepted)
+        dialog.close()
         parent.deleteLater()
 

@@ -1,11 +1,12 @@
 from collections import defaultdict
 from dataclasses import asdict
 from hashlib import sha256
+import logging
 import os
 from pathlib import Path
 import re
 import shutil
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkstemp
 from uuid import uuid4
 
 from lxml import etree
@@ -251,6 +252,10 @@ def _file_identity(stat):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
+class RollbackError(OSError):
+    """Часть файлов требует ручного восстановления после ошибки выгрузки."""
+
+
 def export(packets, schema, paths, storage, confirmer, *, overwrite=None, before_publish=None, before_audit=None,
            excluded=(), ready_only=False):
     if schema.hash != SCHEMA_HASH or not paths or len(paths) != len(packets):
@@ -266,7 +271,8 @@ def export(packets, schema, paths, storage, confirmer, *, overwrite=None, before
     files = [path.name for path in paths]
     with TemporaryDirectory(prefix=".arshin-", dir=directory) as temporary:
         stage = Path(temporary)
-        backup = stage / "original.bak"
+        backup = None
+        retain_backup = False
         audit_items = []
         written = []
         try:
@@ -289,11 +295,15 @@ def export(packets, schema, paths, storage, confirmer, *, overwrite=None, before
                     }))
             if before_publish:
                 before_publish()
-            for path in paths:
+            for path, (expected_payload, _) in zip(paths, packets):
                 pending = stage / path.name
+                identity = _file_identity(pending.stat())
                 if overwrite is not None:
                     if _file_identity(path.stat()) != _file_identity(overwrite):
                         raise OSError("Выбранный файл изменился после подтверждения замены.")
+                    descriptor, name = mkstemp(prefix=".arshin-original-", suffix=".bak", dir=directory)
+                    os.close(descriptor)
+                    backup = Path(name)
                     shutil.copy2(path, backup)
                     if _file_identity(path.stat()) != _file_identity(overwrite):
                         raise OSError("Выбранный файл изменился после подтверждения замены.")
@@ -302,7 +312,7 @@ def export(packets, schema, paths, storage, confirmer, *, overwrite=None, before
                     pending.rename(path)  # On Windows rename fails if the destination exists.
                 else:
                     os.link(pending, path)
-                written.append(path)
+                written.append((path, identity, sha256(expected_payload).digest()))
             file_hashes = {}
             for path, (_, expected) in zip(paths, packets):
                 payload = path.read_bytes()
@@ -312,13 +322,45 @@ def export(packets, schema, paths, storage, confirmer, *, overwrite=None, before
                 before_audit()
             storage.record_export(uuid4().hex[:12], directory, files, schema.hash, RULES, list(excluded), confirmer,
                                   audit_items, mode="ready_only" if ready_only else "all", file_hashes=file_hashes)
-        except Exception:
-            for path in reversed(written):
-                if overwrite is not None:
-                    backup.replace(path)
-                else:
-                    path.unlink(missing_ok=True)
+        except Exception as original:
+            logging.exception("Ошибка формирования пакета XML")
+            failures = []
+            for path, identity, digest in reversed(written):
+                try:
+                    try:
+                        current = path.stat()
+                    except FileNotFoundError:
+                        if backup is None:
+                            continue
+                        # Восстанавливаем под свободным именем без замены нового файла.
+                        if os.name == "nt":
+                            backup.rename(path)
+                        else:
+                            os.link(backup, path)
+                        continue
+                    if (_file_identity(current) != identity or sha256(path.read_bytes()).digest() != digest
+                            or _file_identity(path.stat()) != identity):
+                        raise OSError("Файл изменён после записи генератором.")
+                    if backup is not None:
+                        backup.replace(path)
+                    else:
+                        path.unlink()
+                except Exception:
+                    logging.exception("Не удалось откатить запись XML %s; оригинал: %s", path, backup)
+                    failures.append(str(path))
+                    retain_backup = backup is not None
+            if failures:
+                detail = "Не удалось откатить запись XML: " + ", ".join(failures)
+                if retain_backup:
+                    detail += f"\nСохранённый оригинал: {backup}"
+                raise RollbackError(detail) from original
             raise
+        finally:
+            if backup is not None and not retain_backup:
+                try:
+                    backup.unlink(missing_ok=True)
+                except OSError:
+                    logging.exception("Не удалось удалить временную копию XML %s", backup)
     return paths
 
 

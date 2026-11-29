@@ -371,7 +371,7 @@ class Storage:
             return [dict(row) for row in db.execute("select * from exports order by created desc, id desc")]
 
     def export_page(self, *, query="", first_day=None, end_day=None, status="", mode=None,
-                    offset=0, limit=100, cancelled=None):
+                    offset=0, limit=100, cancelled=None, before=None, since_rowid=None):
         where, parameters = [], {}
         if first_day is not None:
             where.append("julianday(e.created) >= julianday(:day_from)")
@@ -402,6 +402,15 @@ class Storage:
                 ))
             )""")
             parameters["term"] = term
+        order_date = "coalesce(julianday(e.created), -1)"
+        order = f"{order_date} desc, e.id desc"
+        if before is not None:
+            where.append(f"({order_date}, e.id) < (coalesce(julianday(:date), -1), :id)")
+            parameters["date"], parameters["id"] = before
+        if since_rowid is not None:
+            where.append("e.rowid > :since_rowid")
+            parameters["since_rowid"] = since_rowid
+            order = "e.rowid"
         conditions = "where " + " and ".join(where) if where else ""
         with self.session() as db:
             if cancelled:
@@ -409,9 +418,10 @@ class Storage:
             db.create_function("casefold", 1, lambda value: str(value).casefold() if value is not None else "")
             db.create_function("file_name", 1, lambda value: str(value or "").replace("\\", "/").rsplit("/", 1)[-1])
             page = db.execute(f"""
-                select e.id, e.created, e.directory, e.files, e.status, {EXPORT_MODE} as export_mode
+                select e.id, e.created, e.directory, e.files, e.status, {EXPORT_MODE} as export_mode,
+                       e.rowid as sequence, {order_date} as sort_date, (select max(rowid) from exports) as watermark
                 from exports e {conditions}
-                order by julianday(e.created) desc, e.id desc limit :limit offset :offset
+                order by {order} limit :limit offset :offset
             """, {**parameters, "limit": limit + 1, "offset": offset}).fetchall()
             ids = [row["id"] for row in page[:limit]]
             counts = {}

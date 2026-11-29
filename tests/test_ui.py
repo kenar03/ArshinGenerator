@@ -31,12 +31,13 @@ from arshin_generator.pdf_export import PdfResult
 from arshin_generator.storage import Storage
 from arshin_generator.source_files import CHANGED, UNAVAILABLE, check_content
 from arshin_generator.registry import EquipmentCandidate, EquipmentLookup, lookup_equipment, lookup_key
-from arshin_generator.ui.common import Form
-from arshin_generator.ui.dialogs import HistoryDialog, XmlDialog
+from arshin_generator.ui.export_history import HistoryPage
+from arshin_generator.ui.dialogs import XmlPage
 from arshin_generator.ui.main import MainWindow
 from arshin_generator.ui.style import apply_theme
-from arshin_generator.ui.protocols import ProtocolDialog, serial_summary
+from arshin_generator.ui.protocols import ProtocolPage, serial_summary
 from arshin_generator.verification import RegistrySession, TypeLookup
+from tests.qt_environment import application
 from tests.test_workflow import INCOMPLETE, SAMPLE, SAMPLE_METHOD, equipment, fixture, sample_copy_with_kind, seed_lab
 from tests.test_public_registry import FixtureClient, etalon, mieta, registry_http
 
@@ -66,7 +67,7 @@ class InterfaceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        cls.app = QApplication.instance() or QApplication([])
+        cls.app = application()
         apply_theme(cls.app)
 
     def test_selection_contrast_is_independent_of_system_palette(self):
@@ -145,7 +146,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertTrue(main.export_btn.isEnabled())
             self.assertEqual(main.source_model.rows[0][1][2:], ("ТСП/ТСМ", 25, "Готов"))
             self.assertFalse(main.notice.text())
-            overview = ProtocolDialog(main, protocol)
+            overview = ProtocolPage(main, protocol)
             self.assertEqual(overview.findChildren(QLineEdit), [overview.year_input])
             self.assertEqual(overview.year_input.text(), "")
             texts = "\n".join(label.text() for label in overview.findChildren(QLabel))
@@ -201,7 +202,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertEqual(history["schema_hash"], SCHEMA_HASH)
             self.assertEqual(history["directory"], str(path))
             self.assertEqual(json.loads(history["files"]), [file.name])
-            viewer = XmlDialog(main, [file], main.schema, main.storage.export_context(history["id"]))
+            viewer = XmlPage(main, [file], main.schema, main.storage.export_context(history["id"]))
             viewer.search.setText("009W6")
             self.assertEqual(viewer.model.rowCount(), 1)
             self.assertIn("соответствует", viewer.status.text())
@@ -229,7 +230,7 @@ class InterfaceTests(unittest.TestCase):
             second = fixture(path / "Второй файл.xlsm", "ТЕСТ-2", "002B6")
             main.protocols = [first, second]
             main.recheck()
-            dialog = ProtocolDialog(main, first)
+            dialog = ProtocolPage(main, first)
             before = {p.path: p.path.read_bytes() for p in (first, second)}
             with patch("arshin_generator.ui.protocols.QDesktopServices.openUrl", return_value=True) as launch, \
                     patch("arshin_generator.ui.protocols.message") as error, \
@@ -255,7 +256,7 @@ class InterfaceTests(unittest.TestCase):
             protocol = fixture(path / "Файл.xltm", "ТЕСТ", "001B6")
             main.protocols = [protocol]
             main.recheck()
-            dialog = ProtocolDialog(main)
+            dialog = ProtocolPage(main)
             with patch("arshin_generator.ui.protocols.QDesktopServices.openUrl", return_value=False) as launch, \
                     patch("arshin_generator.ui.protocols.message") as error:
                 dialog.open_excel_btn.click()
@@ -292,7 +293,7 @@ class InterfaceTests(unittest.TestCase):
             main.protocols = [protocol]
             self.verify_protocols(main)
             self.assertTrue(main.can_export)
-            dialog = ProtocolDialog(main, protocol)
+            dialog = ProtocolPage(main, protocol)
             texts = [label.text() for label in dialog.findChildren(QLabel)]
             self.assertIn("Приборов: 2 · Пригодны: 1 · Непригодны: 1", texts)
             self.assertEqual([row[1] for row in dialog.instrument_model.rows],
@@ -318,9 +319,10 @@ class InterfaceTests(unittest.TestCase):
             seed_lab(main.storage)
             main.protocols = [protocol]
             self.verify_protocols(main)
-            dialog = ProtocolDialog(main, protocol)
-            dialog.resize(510, 420)
-            dialog.show()
+            main.resize(680, 440)
+            main.show()
+            main.open_protocol(protocol)
+            dialog = main.pages.currentWidget()
             self.app.processEvents()
             labels = dialog.findChildren(QLabel)
             self.assertEqual(dialog.instrument_model.rowCount(), 3)
@@ -369,7 +371,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertIn("лист «Отчёт», ячейку A33", common)
             self.assertTrue(record.equipment)
             self.assertFalse(record.registry_issues or record.registry_pending)
-            overview = ProtocolDialog(main, main.protocols[0])
+            overview = ProtocolPage(main, main.protocols[0])
             self.assertEqual(overview.findChildren(QLineEdit), [overview.year_input])
             self.assertEqual(overview.equipment_models["mis"].rows[0][1][-1], "Проверено")
             overview.close()
@@ -420,7 +422,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertFalse(any("11111-11" in url or "22222-22" in url for url in server.calls))
             self.assertFalse(main.export_all_action.isEnabled())
             self.assertFalse(main.can_refresh_for_export())
-            dialog = ProtocolDialog(main)
+            dialog = ProtocolPage(main)
             labels = [widget.text() for widget in dialog.scroll.widget().findChildren(QLabel)]
             excel = labels[labels.index("Проверка протокола Excel") + 1]
             registry = labels[labels.index("Проверка ФИФ ОЕИ") + 1]
@@ -449,7 +451,7 @@ class InterfaceTests(unittest.TestCase):
                     self.assertEqual(sum(server.calls.values()), 1)
                     self.assertEqual(main.workspace.type_lookups["56560-14"].title, "Тип 56560-14")
                     self.assertFalse(main.can_export)
-                    dialog = ProtocolDialog(main)
+                    dialog = ProtocolPage(main)
                     texts = "\n".join(widget.text() for widget in dialog.scroll.widget().findChildren(QLabel))
                     self.assertIn("Укажите корректную дату поверки", texts)
                     self.assertIn("нужна корректная дата поверки из Excel", texts)
@@ -473,7 +475,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertIn("имеет неверный формат", " ".join(record.data_issues))
             self.assertIn("заключения расходятся", " ".join(record.data_issues))
             self.assertTrue(record.protocol.serial_issue)
-            dialog = ProtocolDialog(main)
+            dialog = ProtocolPage(main)
             texts = "\n".join(widget.text() for widget in dialog.scroll.widget().findChildren(QLabel))
             self.assertIn("нужен корректный регистрационный номер из Excel", texts)
             self.assertIn("Средства поверки: проверено 1 из 1", texts)
@@ -497,7 +499,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertFalse(server.calls)
             self.assertFalse(main.workspace.requests or main.workspace.type_numbers or main.results)
             for protocol in main.protocols:
-                dialog = ProtocolDialog(main, protocol)
+                dialog = ProtocolPage(main, protocol)
                 texts = "\n".join(widget.text() for widget in dialog.scroll.widget().findChildren(QLabel))
                 self.assertIn("книга не прочитана или её формат не распознан", texts)
                 dialog.close()
@@ -508,7 +510,7 @@ class InterfaceTests(unittest.TestCase):
             self.wait_for_import(main)
             self.assertEqual(sum(server.calls.values()), 3)
             self.assertFalse(main.results or main.can_export or main.can_refresh_for_export())
-            dialog = ProtocolDialog(main, main.protocols[-1])
+            dialog = ProtocolPage(main, main.protocols[-1])
             texts = "\n".join(widget.text() for widget in dialog.scroll.widget().findChildren(QLabel))
             self.assertIn("Нет сохранённых групп измерений", texts)
             self.assertIn("Укажите фактического владельца СИ", texts)
@@ -531,7 +533,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertTrue(record.registry_pending)
             self.assertFalse(main.export_all_action.isEnabled())
             self.assertFalse(main.can_refresh_for_export())
-            dialog = ProtocolDialog(main)
+            dialog = ProtocolPage(main)
             labels = [widget.text() for widget in dialog.scroll.widget().findChildren(QLabel)]
             excel = labels[labels.index("Проверка протокола Excel") + 1]
             registry = labels[labels.index("Проверка ФИФ ОЕИ") + 1]
@@ -634,7 +636,7 @@ class InterfaceTests(unittest.TestCase):
             main.workspace.type_lookups["56560-14"] = TypeLookup(issue="В реестре не найден точный тип СИ 56560-14.")
             main.recheck()
             self.assertEqual(main.source_model.rows[0][1][-1], "Требуется исправление")
-            type_dialog = ProtocolDialog(main, p)
+            type_dialog = ProtocolPage(main, p)
             self.assertIn("не найден точный тип СИ", "\n".join(label.text() for label in type_dialog.findChildren(QLabel)))
             type_dialog.close()
             self.assertFalse(main.can_export)
@@ -646,7 +648,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertEqual(main.source_model.rows[0][1][-1], "Не удалось проверить")
             self.assertFalse(main.results[0].data_issues)
             self.assertFalse(main.can_export)
-            dialog = ProtocolDialog(main, p)
+            dialog = ProtocolPage(main, p)
             texts = "\n".join(label.text() for label in dialog.findChildren(QLabel))
             self.assertIn("Средства поверки: проверено 0 из 1", texts)
             self.assertIn("Проверьте связь с ФИФ ОЕИ и нажмите «Перепроверить»", texts)
@@ -665,7 +667,7 @@ class InterfaceTests(unittest.TestCase):
             self.verify_protocols(main)
             self.assertFalse(main.can_export)
             self.assertIsNone(main.settings_btn.menu())
-            dialog = ProtocolDialog(main, main.protocols[0])
+            dialog = ProtocolPage(main, main.protocols[0])
             detail = "\n".join(label.text() for label in dialog.findChildren(QLabel))
             self.assertEqual(detail.count("Приборов с незавершёнными измерениями: 25"), 1)
             self.assertIn("Приборов: 25 · Пригодны: 0 · Непригодны: 0 · Проблемных: 25", detail)
@@ -692,7 +694,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertEqual(sum(server.calls.values()), 3)
             self.assertEqual(main.workspace.type_lookups, {"34039-07": TypeLookup(title="Тип 34039-07")})
             self.assertFalse(main.export_all_action.isEnabled())
-            preview = ProtocolDialog(main)
+            preview = ProtocolPage(main)
             texts = "\n".join(label.text() for label in preview.findChildren(QLabel))
             self.assertIn("34039-07 · Тип 34039-07", texts)
             self.assertEqual(texts.count("нет подтверждённого правила"), 1)
@@ -712,7 +714,7 @@ class InterfaceTests(unittest.TestCase):
             seed_lab(main.storage)
             main.protocols = [p]
             main.recheck()
-            preview = ProtocolDialog(main)
+            preview = ProtocolPage(main)
             texts = "\n".join(label.text() for label in preview.findChildren(QLabel))
             self.assertEqual(texts.count("Сохранённый результат ЧЭ расходится с допусками"), 1)
             self.assertIn("Для № 001B6 проверьте Данные!I2, Таблицы!C35:J36", texts)
@@ -739,7 +741,7 @@ class InterfaceTests(unittest.TestCase):
             }])
             main.workspace.lookups[lookup_key(item, day.isoformat())] = lookup_equipment(item, day, client)
             main.recheck()
-            preview = ProtocolDialog(main)
+            preview = ProtocolPage(main)
             texts = "\n".join(label.text() for label in preview.findChildren(QLabel))
             self.assertIn("Сведения ФИФ ОЕИ подтверждены", texts)
             self.assertEqual(preview.equipment_models["mis"].rows[0][1][-1], "Проверено")
@@ -780,10 +782,13 @@ class InterfaceTests(unittest.TestCase):
             self.assertEqual(main.source.horizontalHeader().select_all.checkState(), Qt.CheckState.PartiallyChecked)
 
             main.source.selectRow(0)
-            with patch.object(ProtocolDialog, "exec", return_value=0):
-                main.show_results()
-                main.source.doubleClicked.emit(main.source_model.index(1, 1))
-            dialog = ProtocolDialog(main)
+            main.open_selected()
+            self.assertIs(main.pages.currentWidget().protocol, main.protocols[0])
+            main.pages.pop()
+            main.source.doubleClicked.emit(main.source_model.index(1, 1))
+            self.assertIs(main.pages.currentWidget().protocol, main.protocols[1])
+            main.pages.pop()
+            dialog = ProtocolPage(main)
             self.assertEqual(dialog.instrument_model.rows[0][1][0], "001B6")
             dialog.selector.setCurrentIndex(1)
             texts = [label.text() for label in dialog.scroll.widget().findChildren(QLabel)]
@@ -791,8 +796,8 @@ class InterfaceTests(unittest.TestCase):
             self.assertIn("Протокол ТЕСТ-ВТОРОЙ · ТСП/ТСМ", texts)
             dialog.close()
             apply_theme(self.app)
-            with patch("arshin_generator.ui.main.laboratory_settings", return_value=False):
-                main.settings_btn.click()
+            main.settings_btn.click()
+            main.protocols_btn.click()
             main.recheck()
             self.assertEqual(sum(server.calls.values()), 3)
             self.assertEqual(main.source_model.marked_paths, {file})
@@ -813,7 +818,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertFalse(main.export_all_action.isEnabled())
             self.assertEqual(main.source_model.rows[0][1][-1], "Требуется исправление")
             self.assertEqual(main.source_model.rows[1][1][-1], "Готов")
-            details = ProtocolDialog(main, main.protocols[0])
+            details = ProtocolPage(main, main.protocols[0])
             self.assertIn("Срок поверки средства истёк", "\n".join(label.text() for label in details.findChildren(QLabel)))
             self.assertEqual(details.equipment_models["mis"].rows[0][1][-1], "Срок истёк")
             details.close()
@@ -844,7 +849,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertTrue(main.export_btn.isEnabled())
             self.assertTrue(all(row[-1] == "Требуется повторная проверка" for _, row in main.source_model.rows))
             self.assertTrue(all(r.registry_pending and not r.data_issues for r in main.results))
-            details = ProtocolDialog(main, main.protocols[0])
+            details = ProtocolPage(main, main.protocols[0])
             texts = "\n".join(label.text() for label in details.scroll.widget().findChildren(QLabel))
             self.assertIn("Требуется повторная проверка", texts)
             self.assertIn("Нужна актуальная проверка типа СИ", texts)
@@ -852,10 +857,10 @@ class InterfaceTests(unittest.TestCase):
             self.assertIn("Ошибок в протоколе Excel не обнаружено", texts)
             details.close()
             self.assertEqual(main.expiry_timer.interval(), REGISTRY_TTL * 500)
-            with patch.object(ProtocolDialog, "exec", return_value=0) as preview:
-                main.open_protocol(main.protocols[0])
-                main.open_protocol(main.protocols[1])
-                self.assertEqual(preview.call_count, 2)
+            for protocol in main.protocols:
+                main.open_protocol(protocol)
+                self.assertIs(main.pages.currentWidget().protocol, protocol)
+                main.pages.pop()
             self.assertEqual(server.calls, initial)
 
             output = path / "verified.xml"
@@ -888,7 +893,7 @@ class InterfaceTests(unittest.TestCase):
             model = main.source_model
             main.source.selectRow(0)
             model.setData(model.index(1, 0), Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole)
-            overview = ProtocolDialog(main, main.protocols[0])
+            overview = ProtocolPage(main, main.protocols[0])
 
             fixture(files[0], "ТЕСТ-1-ИСПРАВЛЕН", "011B6", sticker="")
             files[1].unlink()
@@ -1169,7 +1174,7 @@ class InterfaceTests(unittest.TestCase):
             fixture(file, "ТЕСТ-ГОД", "", count=2, dual=True, sticker="")
             main.import_paths([file])
             self.wait_for_import(main)
-            preview = ProtocolDialog(main)
+            preview = ProtocolPage(main)
             self.assertEqual(preview.year_input.text(), "2026")
             self.assertIn("Предполагаемый год — год поверки.",
                           [label.text() for label in preview.scroll.widget().findChildren(QLabel)])
@@ -1322,7 +1327,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertEqual(main.source_model.rows[0][1][-1], "Готов")
             self.assertEqual(main.summary.text(), "Протоколов 8  ·  Приборов 8  ·  Готово 1")
             self.assertFalse(any("mi_number=001" in url for url in server.calls - initial))
-            dialog = ProtocolDialog(main, main.protocols[-1])
+            dialog = ProtocolPage(main, main.protocols[-1])
             texts = "\n".join(label.text() for label in dialog.scroll.widget().findChildren(QLabel))
             self.assertIn("Укажите фактического владельца", texts)
             self.assertIn("пропущена из-за приостановки", texts)
@@ -1367,7 +1372,7 @@ class InterfaceTests(unittest.TestCase):
                     main.import_paths([file])
                     self.wait_for_import(main)
                     self.assertEqual(main.source_model.rows[0][1][-1], "Требуется исправление")
-                    details = ProtocolDialog(main, main.protocols[0])
+                    details = ProtocolPage(main, main.protocols[0])
                     self.assertIn(f"ячейку {cell}", "\n".join(label.text() for label in details.findChildren(QLabel)))
                     details.close()
                     self.assertFalse(main.can_export)
@@ -1385,7 +1390,7 @@ class InterfaceTests(unittest.TestCase):
             main.protocols = [first, second]
             self.verify_protocols(main)
             self.assertEqual([row[1][2] for row in main.source_model.rows], ["ТСП/ТСМ", "Тестовый формат"])
-            preview = ProtocolDialog(main, first)
+            preview = ProtocolPage(main, first)
             texts = [label.text() for label in preview.scroll.widget().findChildren(QLabel)]
             self.assertIn("Протокол ТЕСТ-ТСП · ТСП/ТСМ", texts)
             self.assertIn("ТСП-0193", texts)
@@ -1404,7 +1409,7 @@ class InterfaceTests(unittest.TestCase):
             main = self.window(path)
             main.storage.record_export("batch", path, ["test.xml"], SCHEMA_HASH, "Тест", [], "Тест", [])
             main.storage.change_status("batch", "Загружен", "Заявка 123", "Сотрудник")
-            history = HistoryDialog(main, main.storage, main.schema)
+            history = HistoryPage(main, main.storage, main.schema)
             loop = QEventLoop()
             history.task.finished.connect(loop.quit)
             QTimer.singleShot(5000, loop.quit)
@@ -1419,7 +1424,7 @@ class InterfaceTests(unittest.TestCase):
                 events = [row["event"] for row in db.execute("select event from audit order by id")]
             self.assertIn("Статус пакета подтверждён вручную", events)
             self.assertIn("XML сформирован", events)
-            history.done(QDialog.DialogCode.Accepted)
+            history.shutdown()
 
     def test_import_audit_failure_keeps_queue_and_database_consistent(self):
         with TemporaryDirectory() as directory:
@@ -1507,14 +1512,13 @@ class InterfaceTests(unittest.TestCase):
                 auto.click()
                 self.assertTrue(choose.isEnabled())
                 choose.click()
-                form._accept()
-                return form.result()
+                form.save()
 
-            with patch.object(Form, "exec", new=configure), \
-                    patch.object(QFileDialog, "getExistingDirectory", return_value=str(automatic)) as directory_dialog, \
+            with patch.object(QFileDialog, "getExistingDirectory", return_value=str(automatic)) as directory_dialog, \
                     patch.object(main, "recheck") as recheck, \
                     patch.object(main, "start_registry_checks") as registry:
                 main.settings_btn.click()
+                configure(main.settings_page)
                 directory_dialog.assert_called_once()
                 recheck.assert_not_called()
                 registry.assert_not_called()
@@ -1530,11 +1534,10 @@ class InterfaceTests(unittest.TestCase):
                 manual, auto = form.findChildren(QRadioButton)
                 self.assertTrue(auto.isChecked())
                 manual.click()
-                form._accept()
-                return form.result()
+                form.save()
 
-            with patch.object(Form, "exec", new=switch_to_manual):
-                reopened.settings_btn.click()
+            reopened.settings_btn.click()
+            switch_to_manual(reopened.settings_page)
             self.assertEqual(reopened.storage.xml_output(), (False, str(automatic)))
             self.assertEqual(reopened.output_folder(), previous)
 
@@ -1553,11 +1556,10 @@ class InterfaceTests(unittest.TestCase):
 
             def open_settings(form):
                 self.assertEqual(sum(server.calls.values()), 3)
-                form.reject()
-                return form.result()
+                main.cancel_settings()
 
-            with patch.object(Form, "exec", new=open_settings):
-                main.settings_btn.click()
+            main.settings_btn.click()
+            open_settings(main.settings_page)
             main.recheck_btn.click()
             self.wait_for_import(main)
             self.assertEqual(sum(server.calls.values()), 3)
@@ -1572,17 +1574,17 @@ class InterfaceTests(unittest.TestCase):
                 self.wait_for_import(main)
                 self.assertTrue(refresh.isEnabled())
                 self.assertIn(main.notice.text(), [label.text() for label in form.findChildren(QLabel)])
-                form.reject()
-                return form.result()
+                main.cancel_settings()
 
-            with patch.object(Form, "exec", new=force):
-                main.settings_btn.click()
-                self.assertEqual(sum(server.calls.values()), 6)
-                self.assertIn("Обновлено: 2 · Не удалось проверить: 0", main.notice.text())
-                self.assertTrue(main.can_export)
-                previous = [tuple(row) for row in storage.registry_cache(0, session.wall_clock())]
-                server.response = lambda *_: (401, {})
-                main.settings_btn.click()
+            main.settings_btn.click()
+            force(main.settings_page)
+            self.assertEqual(sum(server.calls.values()), 6)
+            self.assertIn("Обновлено: 2 · Не удалось проверить: 0", main.notice.text())
+            self.assertTrue(main.can_export)
+            previous = [tuple(row) for row in storage.registry_cache(0, session.wall_clock())]
+            server.response = lambda *_: (401, {})
+            main.settings_btn.click()
+            force(main.settings_page)
             self.assertIn("Данные ФИФ ОЕИ не обновлены", main.notice.text())
             self.assertIn("Не удалось проверить: 2", main.notice.text())
             self.assertFalse(main.can_export)
@@ -1607,7 +1609,7 @@ class InterfaceTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             main = self.window(Path(directory))
             main.show()
-            buttons = (main.add_btn, main.remove_btn, main.recheck_btn, main.preview_btn,
+            buttons = (main.add_btn, main.remove_btn, main.recheck_btn,
                        main.export_btn, main.pdf.action)
             for width in (680, 1000):
                 main.resize(width, 550)
@@ -1668,12 +1670,11 @@ class InterfaceTests(unittest.TestCase):
                 field = next(w for w in form.findChildren(QLineEdit) if w.accessibleName() == "Папка для сохранения PDF")
                 picker = next(w for w in field.parentWidget().findChildren(QPushButton) if w.text() == "Обзор…")
                 picker.click()
-                form._accept()
-                return form.result()
+                form.save()
 
-            with patch.object(Form, "exec", new=configure), \
-                    patch.object(QFileDialog, "getExistingDirectory", return_value=str(root)):
+            with patch.object(QFileDialog, "getExistingDirectory", return_value=str(root)):
                 main.settings_btn.click()
+                configure(main.settings_page)
             main.close()
             reopened = self.window(root)
             with patch.object(QFileDialog, "getExistingDirectory") as choose:
@@ -1853,7 +1854,7 @@ class InterfaceTests(unittest.TestCase):
             key = lookup_key(item, day.isoformat())
             main.workspace.lookups[key] = found
             main.recheck()
-            dialog = ProtocolDialog(main, protocol)
+            dialog = ProtocolPage(main, protocol)
             texts = "\n".join(label.text() for label in dialog.scroll.widget().findChildren(QLabel))
             self.assertEqual(texts.count("Не удалось однозначно подтвердить запись"), 1)
             self.assertIn(item.source, texts)
@@ -1888,7 +1889,7 @@ class InterfaceTests(unittest.TestCase):
             main.protocols = [good, bad]
             self.verify_protocols(main)
             self.assertTrue(main.can_export)
-            dialog = ProtocolDialog(main, good)
+            dialog = ProtocolPage(main, good)
             [good_xml, bad_xml], errors, _ = main.schema.inspect(format_packets(main.results, main.schema)[0][0])
             self.assertFalse(errors)
             fields = preview_fields(dialog)
@@ -1941,20 +1942,19 @@ class InterfaceTests(unittest.TestCase):
             p = fixture(path / "original.xlsx", "Один", "001B6", sticker="")
             main.protocols = [p]
             self.verify_protocols(main)
-            dialog = ProtocolDialog(main, p)
+            dialog = ProtocolPage(main, p)
 
             def edit(form):
-                self.assertEqual(form.values(), {"sign_cipher": "ВЦЯ", "calibration": False})
+                self.assertEqual(form.editor.values(), {"sign_cipher": "ВЦЯ", "calibration": False})
                 cipher = form.editor.controls["sign_cipher"]
                 calibration = form.editor.controls["calibration"]
                 self.assertEqual(calibration.currentText(), "Нет")
                 cipher.setText("ТСТ")
                 calibration.setCurrentText("Да")
-                form._accept()
-                return form.result()
+                form.save()
 
-            with patch.object(Form, "exec", new=edit):
-                main.settings_btn.click()
+            main.settings_btn.click()
+            edit(main.settings_page)
             self.assertEqual(preview_fields(dialog)["Условный шифр знака поверки"], "ТСТ")
             self.assertEqual(preview_fields(dialog)["Использование результатов калибровки"], "Да")
             xml = result_element(main.results[0])

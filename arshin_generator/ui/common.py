@@ -4,8 +4,8 @@ import sys
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
-    QPlainTextEdit, QPushButton, QScrollArea, QTableView, QVBoxLayout, QWidget,
+    QComboBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+    QPlainTextEdit, QPushButton, QTableView, QWidget,
     QAbstractItemView, QApplication, QHeaderView,
 )
 
@@ -212,44 +212,3 @@ class Fields(QWidget):
                 except ValueError:
                     pass
             control.setText(content)
-
-
-class Form(QDialog):
-    def __init__(self, parent, title, guidance="", *, size=(610, 700), save="Сохранить"):
-        super().__init__(parent)
-        apply_dialog_icon(self)
-        self.setWindowTitle(title)
-        fit_window(self, *size)
-        self.editor = Fields()
-        self.validate = None
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(18, 16, 18, 16)
-        outer.addWidget(label(title, "heading"))
-        if guidance:
-            outer.addWidget(label(guidance))
-        scroll = QScrollArea()
-        scroll.setWidget(self.editor)
-        scroll.setWidgetResizable(True)
-        outer.addWidget(scroll, 1)
-        actions = QHBoxLayout()
-        actions.addStretch()
-        actions.addWidget(button("Отмена", self.reject))
-        confirm = button(save, self._accept, primary=True)
-        confirm.setDefault(True)
-        actions.addWidget(confirm)
-        outer.addLayout(actions)
-
-    def field(self, key, title, kind="text", value=None, choices=None, readonly=False):
-        return self.editor.field(key, title, kind, value, choices, readonly)
-
-    def values(self):
-        return self.editor.values()
-
-    def _accept(self):
-        try:
-            if self.validate:
-                self.validate(self.values())
-        except ValueError as exc:
-            message(self, "Проверьте введённые данные", str(exc), error=True)
-            return
-        self.accept()

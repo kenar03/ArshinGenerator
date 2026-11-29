@@ -16,19 +16,20 @@ from arshin_generator.readers import read_protocol
 from arshin_generator.source_files import UNAVAILABLE
 from arshin_generator.storage import Storage
 from arshin_generator.ui.main import MainWindow
-from arshin_generator.ui.protocols import ProtocolDialog
+from arshin_generator.ui.protocols import ProtocolPage
 from arshin_generator.ui.style import apply_theme
 from arshin_generator.verification import RegistrySession
 from arshin_generator.workspace import SESSION_SETTING
 from tests import test_ui
 from tests.test_public_registry import registry_http
+from tests.qt_environment import application
 from tests.test_workflow import fixture
 
 
 class WorkspaceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.app = QApplication.instance() or QApplication([])
+        cls.app = application()
         apply_theme(cls.app)
 
     def setUp(self):
@@ -104,13 +105,12 @@ class WorkspaceTests(unittest.TestCase):
         self.app.processEvents()
         bar = main.tabs.bar
         # Панель вкладок не резервирует пустое место правее вкладок.
-        self.assertFalse(bar.usesScrollButtons())
+        self.assertTrue(bar.usesScrollButtons())
         self.assertFalse(bar.drawBase())
         self.assertLessEqual(abs(bar.width() - bar.sizeHint().width()), 2)
-        # Вкладки отделены от панели кнопок вертикальным отступом 10–12 px.
-        gap = main.add_btn.geometry().top() - bar.geometry().bottom()
-        self.assertGreaterEqual(gap, 10)
-        self.assertLessEqual(gap, 14)
+        self.assertEqual(main.tab_line.geometry().top(), bar.geometry().bottom() + 1)
+        self.assertEqual(main.tab_line.width(), main.protocol_page.width())
+        self.assertIn(main.add_btn.y() - main.tab_line.y() - 1, range(6, 9))
         # Несколько вкладок не растягивают панель за размер вкладок.
         for _ in range(3):
             main.tabs.new_tab()
@@ -144,7 +144,7 @@ class WorkspaceTests(unittest.TestCase):
             expected_scroll = scroll.value()
             self.assertGreater(expected_scroll, 0)
             first_model = first.protocols[0]
-            first_view = ProtocolDialog(main, first_model)
+            first_view = ProtocolPage(main, first_model)
             before = server.calls.copy()
             main.tabs.new_tab()
             second = main.workspace

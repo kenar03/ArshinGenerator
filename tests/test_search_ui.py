@@ -205,7 +205,8 @@ class SearchTests(unittest.TestCase):
         main = self.window()
         main.show()
         area = main.screen().availableGeometry()
-        expected = QRect(area.x() + 70, area.y() + 70, 750, 465)
+        expected = QRect(0, 0, 750, 465)
+        expected.moveCenter(area.center())
         main.setGeometry(expected)
         header = main.source.horizontalHeader()
         widths = [174, 155, 92, 277]

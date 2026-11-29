@@ -10,12 +10,12 @@ import sqlite3
 from PySide6.QtCore import QEvent, QModelIndex, QSignalBlocker, QStandardPaths, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QBoxLayout, QComboBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLineEdit, QMainWindow, QMenu, QToolButton,
+    QBoxLayout, QFrame, QComboBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLineEdit, QMainWindow, QMenu, QToolButton,
     QVBoxLayout, QWidget,
 )
 
 from .. import APP_NAME
-from ..arshin import automatic_paths, export, format_packets, split_paths
+from ..arshin import RollbackError, automatic_paths, export, format_packets, split_paths
 from ..domain import CHECKING, CORRECTION, READY, RECHECK, UNVERIFIED
 from ..export_plan import ExportPlan
 from ..readers import EXTENSIONS, read_protocol
@@ -24,13 +24,14 @@ from ..source_files import (CHANGED, SOURCE_MESSAGES, StaleSources, absolute_pat
                             paths_to_reload)
 from ..verification import RegistrySession
 from .common import apply_dialog_icon, button, fit_window, label, message, selected, table
-from .dialogs import HistoryDialog
+from .export_history import HistoryPage
+from .pages import PageStack, on_enter
 from .file_tasks import FileTask
 from .export_confirmation import confirm_export_plan, confirm_repeat_export
 from .protocol_list import STATUS_FILTERS, ProtocolCheckDelegate, ProtocolHeader, ProtocolTableModel
-from .protocols import ProtocolDialog
+from .protocols import ProtocolPage
 from .pdf import PdfControls
-from .workflow import laboratory_settings
+from .workflow import SettingsPage
 from .workspace_tabs import WorkspaceTabs
 from .window_preferences import restore_columns, restore_geometry, save_preferences
 
@@ -151,7 +152,8 @@ class MainWindow(QMainWindow):
         self.xml_thread = None
         self.xml_callback = None
         self.exporting = False
-        self.history_dialog = None
+        self.history_page = None
+        self.settings_page = None
         self.after_registry_check = None
         self.registry_report = None
         self.reload_notice_pending = None
@@ -173,15 +175,31 @@ class MainWindow(QMainWindow):
         layout.setSpacing(8)
 
         header = QHBoxLayout()
-        header.addWidget(label("Протоколы поверки", "workTitle"), 1)
+        self.protocols_btn = button("Протоколы", self.show_protocols)
         self.history_btn = button("История экспорта", self.show_history)
-        header.addWidget(self.history_btn, alignment=Qt.AlignmentFlag.AlignTop)
         self.settings_btn = button("Настройки", self.laboratory_settings)
-        header.addWidget(self.settings_btn, alignment=Qt.AlignmentFlag.AlignTop)
+        self.navigation = (self.protocols_btn, self.history_btn, self.settings_btn)
+        for control in self.navigation:
+            control.setCheckable(True)
+            header.addWidget(control)
+        self.protocols_btn.setChecked(True)
+        header.addStretch()
         layout.addLayout(header)
-
-        layout.addLayout(self.tabs.layout)
-        layout.addSpacing(2)  # Вместе с общим интервалом отделяет вкладки от панели кнопок примерно на 12 px.
+        self.pages = PageStack()
+        layout.addWidget(self.pages)
+        self.protocol_page = QWidget()
+        self.pages.add_root(self.protocol_page)
+        layout = QVBoxLayout(self.protocol_page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(7)
+        tab_strip = QVBoxLayout()
+        tab_strip.setSpacing(0)
+        tab_strip.addLayout(self.tabs.layout)
+        self.tab_line = QFrame()
+        self.tab_line.setObjectName("tabLine")
+        self.tab_line.setFixedHeight(1)
+        tab_strip.addWidget(self.tab_line)
+        layout.addLayout(tab_strip)
 
         self.action_bar = QHBoxLayout()
         self.file_actions = QHBoxLayout()
@@ -206,7 +224,6 @@ class MainWindow(QMainWindow):
         self.recheck_btn.setMenu(reload_menu)
         self.file_actions.addWidget(self.recheck_btn)
         self.file_actions.addStretch()
-        self.preview_btn = button("Просмотреть", self.show_results)
         self.export_btn = QToolButton()
         self.export_btn.setText("Сформировать XML")
         self.export_btn.setObjectName("primary")
@@ -217,13 +234,19 @@ class MainWindow(QMainWindow):
         self.export_ready_action = export_menu.addAction("Только готовые протоколы", self.export_ready_xml)
         self.export_btn.setMenu(export_menu)
         self.export_actions.addStretch()
-        self.export_actions.addWidget(self.preview_btn)
         self.export_actions.addWidget(self.export_btn)
         self.pdf = PdfControls(self)
-        self.export_actions.addWidget(self.pdf.action)
+        self.export_actions.addLayout(self.pdf.buttons)
+        self.action_bar.setSpacing(14)
         self.action_bar.addLayout(self.file_actions)
         self.action_bar.addLayout(self.export_actions)
         layout.addLayout(self.action_bar)
+        controls = (self.add_btn, self.remove_btn, self.recheck_btn, self.export_btn, self.pdf.action, self.pdf.arrow)
+        for control in controls:
+            control.ensurePolished()
+        height = max(control.sizeHint().height() for control in controls)
+        for control in controls:
+            control.setMinimumHeight(height)
 
         search_row = QHBoxLayout()
         self.search_input = QLineEdit()
@@ -259,6 +282,7 @@ class MainWindow(QMainWindow):
         self.source.verticalHeader().setDefaultSectionSize(36)
         layout.addWidget(self.source, 1)
         self.source.doubleClicked.connect(self.open_row)
+        on_enter(self.source, self.open_selected)
 
         self.notice = label("")
         self.summary = label("")
@@ -268,7 +292,8 @@ class MainWindow(QMainWindow):
         footer.addWidget(self.summary, alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom)
         layout.addLayout(footer)
         layout.addWidget(self.pdf.footer)
-        QShortcut(QKeySequence("Ctrl+O"), self, activated=self.pick_files)
+        QShortcut(QKeySequence("Ctrl+O"), self.protocol_page, activated=self.pick_files,
+                  context=Qt.ShortcutContext.WidgetWithChildrenShortcut)
         QShortcut(QKeySequence(Qt.Key.Key_Delete), self.source, activated=self.remove_protocols,
                   context=Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.protocol_width_automatic = not restore_columns(sizes, self.storage)
@@ -339,9 +364,12 @@ class MainWindow(QMainWindow):
                 self.lookup_thread.requestInterruption()
             event.ignore()
         else:
+            if not self.leave_settings():
+                event.ignore()
+                return
             self.expiry_timer.stop()
-            if self.history_dialog is not None:
-                self.history_dialog.close()
+            if self.history_page is not None:
+                self.history_page.shutdown()
             self.tabs.save()
             save_preferences(self, self.source.horizontalHeader(), self.storage,
                              self.window_was_maximized if self.isMinimized() else self.isMaximized())
@@ -353,7 +381,7 @@ class MainWindow(QMainWindow):
             self.window_was_maximized = self.isMaximized()
 
     def dragEnterEvent(self, event):
-        if not self.busy and any(url.isLocalFile() for url in event.mimeData().urls()):
+        if self.pages.currentWidget() is self.protocol_page and not self.busy and any(url.isLocalFile() for url in event.mimeData().urls()):
             event.acceptProposedAction()
 
     def dropEvent(self, event):
@@ -638,8 +666,10 @@ class MainWindow(QMainWindow):
         self.render_protocol_rows(restore_view=restore_view)
         ready = sum(len(self.workspace.group[id(protocol)]) for protocol in self.workspace.protocols
                     if self.workspace.ready(protocol))
-        total = sum(len(protocol.instruments) for protocol in self.workspace.protocols)
+        counts = [self.instrument_count(protocol) for protocol in self.workspace.protocols]
+        total = "—" if None in counts else sum(counts)
         self.summary.setText(f"Протоколов {len(self.workspace.protocols)}  ·  Приборов {total}  ·  Готово {ready}")
+        self.pdf.update_actions()
         self.add_btn.setEnabled(not self.busy)
         self.recheck_btn.setEnabled(bool(self.workspace.protocols) and not self.busy)
         self.settings_btn.setEnabled(not self.busy)
@@ -687,9 +717,8 @@ class MainWindow(QMainWindow):
             state = self.state(protocol)
             if statuses and state not in statuses:
                 continue
-            records = self.workspace.group[id(protocol)]
             rows.append((protocol, ("", protocol.number or protocol.path.name, protocol.reader_name,
-                                    protocol.declared or len(records), state)))
+                                    self.instrument_count(protocol), state)))
         reset = self.source_model.update(rows)
         self.empty.setText("Протоколы по заданным условиям не найдены" if self.workspace.protocols else
                            "Добавьте протоколы Excel или перетащите их сюда.")
@@ -707,37 +736,75 @@ class MainWindow(QMainWindow):
             horizontal.setValue(position[0])
             vertical.setValue(position[1])
         self.update_marks()
-        self.preview_btn.setEnabled(bool(rows) and not self.busy)
+
+    @staticmethod
+    def instrument_count(protocol):
+        if protocol.declared is not None:
+            return protocol.declared
+        return len(protocol.instruments) if protocol.instruments else None
 
     def open_row(self, index):
-        if index.column() != 0:
+        if index.isValid() and index.column() != 0:
             self.open_protocol(self.source_model.rows[index.row()][0])
 
-    def open_protocol(self, protocol):
-        if not self.busy:
-            dialog = ProtocolDialog(self, protocol)
-            dialog.exec()
-            dialog.deleteLater()
+    def open_selected(self):
+        if self.source.selectionModel().hasSelection():
+            self.open_protocol(selected(self.source))
 
-    def show_results(self):
-        if self.source_model.rows and not self.busy:
-            self.open_protocol(selected(self.source) or self.source_model.rows[0][0])
+    def open_protocol(self, protocol):
+        if protocol is not None and not self.busy and self.pages.currentWidget() is self.protocol_page:
+            self.pages.push(ProtocolPage(self, protocol))
+
+    def leave_settings(self):
+        if self.settings_page is None or not self.settings_page.dirty():
+            return True
+        return message(self, "Настройки", "Выйти без сохранения изменений?", ask=True,
+                       confirm_text="Выйти без сохранения", cancel_text="Остаться")
+
+    def set_section(self, page, control):
+        self.pages.show_root(page)
+        for nav in self.navigation:
+            nav.setChecked(nav is control)
+        if self.settings_page is not None and page is not self.settings_page:
+            self.pages.removeWidget(self.settings_page)
+            self.settings_page.deleteLater()
+            self.settings_page = None
+
+    def may_switch(self):
+        if self.source_open_task is not None or not self.leave_settings():
+            for nav in self.navigation:
+                nav.setChecked(nav is self.section_button())
+            return False
+        return True
+
+    def section_button(self):
+        root = self.pages.trail[0] if self.pages.trail else self.pages.currentWidget()
+        if root is self.settings_page:
+            return self.settings_btn
+        return self.history_btn if root is self.history_page else self.protocols_btn
+
+    def cancel_settings(self):
+        self.set_section(self.protocol_page, self.protocols_btn)
+
+    def show_protocols(self):
+        if self.may_switch():
+            self.set_section(self.protocol_page, self.protocols_btn)
 
     def laboratory_settings(self):
-        if laboratory_settings(self, self.storage):
-            self.start_registry_checks()
+        if self.settings_page is not None:
+            self.settings_btn.setChecked(True)
+            return
+        if self.may_switch():
+            self.settings_page = SettingsPage(self, self.storage)
+            self.pages.add_root(self.settings_page)
+            self.set_section(self.settings_page, self.settings_btn)
 
     def show_history(self):
-        if self.history_dialog is None:
-            self.history_dialog = HistoryDialog(self, self.storage, self.schema)
-            self.history_dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-            self.history_dialog.finished.connect(self.history_closed)
-        self.history_dialog.show()
-        self.history_dialog.raise_()
-        self.history_dialog.activateWindow()
-
-    def history_closed(self):
-        self.history_dialog = None
+        if self.may_switch():
+            if self.history_page is None:
+                self.history_page = HistoryPage(self, self.storage, self.schema)
+                self.pages.add_root(self.history_page)
+            self.set_section(self.history_page, self.history_btn)
 
     def output_folder(self):
         documents = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
@@ -972,6 +1039,8 @@ class MainWindow(QMainWindow):
             def completed(files, error):
                 if isinstance(error, RegistryExpired):
                     registry_expired()
+                elif isinstance(error, RollbackError):
+                    self.finish_xml(error)
                 elif isinstance(error, OSError) and automatic and folder is None:
                     logging.warning("Не удалось сохранить XML в настроенную папку", exc_info=error)
                     if message(self, "Сохранение XML",
@@ -1002,12 +1071,14 @@ class MainWindow(QMainWindow):
         elif isinstance(error, ValueError):
             logging.error("Ошибка проверки формата XML", exc_info=error)
             message(self, "Проверка формата XML", str(error), error=True)
+        elif isinstance(error, RollbackError):
+            message(self, "Сохранение XML", str(error), error=True)
         elif error is not None:
             logging.error("Ошибка формирования XML", exc_info=error)
             message(self, "Сохранение XML", "Не удалось сохранить XML. Проверьте права доступа и свободное место.", error=True)
         elif files:
-            if self.history_dialog is not None:
-                self.history_dialog.refresh()
+            if self.history_page is not None:
+                self.history_page.refresh()
             self.report_saved_xml(files, manual, plan)
 
     def reject_stale_export(self, issues, *, ready_only=False):

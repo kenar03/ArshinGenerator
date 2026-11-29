@@ -1,12 +1,12 @@
 from collections import Counter
-import logging
+from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QThread, QUrl, Signal
+from PySide6.QtCore import QObject, QThread, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QMenu, QMessageBox, QProgressBar, QToolButton, QWidget
 
-from ..pdf_export import PdfResult, check_folder, create_pdfs, plan_pdf
+from ..pdf_export import check_folder, create_pdfs, plan_pdf
 from ..readers import EXTENSIONS
 from .common import apply_dialog_icon, button, label, message
 
@@ -21,13 +21,14 @@ class PdfThread(QThread):
         self.replace = replace
 
     def run(self):
-        try:
-            results = create_pdfs(self.jobs, replace_existing=self.replace, progress=self.progress.emit)
-        except Exception:
-            logging.exception("Сбой пакетного экспорта PDF")
-            results = [PdfResult(job.source, "error", "Экспорт PDF прерван. Подробности записаны в журнал.")
-                       for job in self.jobs]
+        results = create_pdfs(self.jobs, replace_existing=self.replace, progress=self.progress.emit)
         self.completed.emit(results)
+
+
+@dataclass
+class BatchResult:
+    folder: Path
+    results: list
 
 
 class PdfControls(QObject):
@@ -36,18 +37,24 @@ class PdfControls(QObject):
         self.window = window
         self.thread = None
         self.selecting = False
-        self.workspace_id = None
-        self.folder = None
-        self.results = []
+        self.batches = {}
         self.action = QToolButton()
         self.action.setText("Создать PDF")
         self.action.setObjectName("pdfAction")
-        self.action.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.arrow = QToolButton()
+        self.arrow.setObjectName("pdfMenu")
+        self.arrow.setArrowType(Qt.ArrowType.DownArrow)
+        self.arrow.setAccessibleName("Выбор протоколов для PDF")
+        self.arrow.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.buttons = QHBoxLayout()
+        self.buttons.setSpacing(0)
+        self.buttons.addWidget(self.action)
+        self.buttons.addWidget(self.arrow)
         self.action.clicked.connect(lambda: self.start())
-        menu = QMenu(self.action)
+        menu = QMenu(self.arrow)
         menu.addAction("Выбрать файлы…", lambda: self.start(self.window.choose_input_files()))
         menu.addAction("Выбрать папку с протоколами…", self.source_folder)
-        self.action.setMenu(menu)
+        self.arrow.setMenu(menu)
 
         self.footer = QWidget()
         row = QHBoxLayout(self.footer)
@@ -127,24 +134,38 @@ class PdfControls(QObject):
     def busy(self):
         return self.thread is not None or self.selecting
 
+    @property
+    def batch(self):
+        return self.batches.get(self.window.workspace.id)
+
+    def update_actions(self):
+        self.action.setEnabled(bool(self.window.protocols) and not self.busy)
+        self.arrow.setEnabled(not self.busy)
+
     def show_workspace(self, workspace_id):
-        self.footer.setVisible(self.workspace_id == workspace_id)
+        batch = self.batches.get(workspace_id)
+        self.footer.setVisible(batch is not None)
+        if batch is not None:
+            self.display_results(batch.results)
+        self.update_actions()
 
     def start(self, paths=None):
         if self.busy:
             return
         workspace = self.window.workspace
         self.selecting = True
+        self.update_actions()
         self.window.tabs.update_controls()
         try:
             self.start_batch(workspace, paths)
         finally:
             self.selecting = False
+            self.update_actions()
             self.window.tabs.update_controls()
 
     def start_batch(self, workspace, paths):
         if paths is None:
-            paths = [protocol.path for protocol in workspace.protocols] or self.window.choose_input_files()
+            paths = [protocol.path for protocol in workspace.protocols]
         if not paths or (folder := self.destination()) is None:
             return
         try:
@@ -160,9 +181,7 @@ class PdfControls(QObject):
             confirm_text="Запомнить папку", cancel_text="Только сейчас",
         ):
             self.window.storage.set_setting("pdf_folder", str(folder))
-        self.folder = folder
-        self.workspace_id = workspace.id
-        self.results = []
+        self.batches[workspace.id] = BatchResult(folder, [])
         self.details.hide()
         self.open.hide()
         self.progress.setRange(0, len(jobs))
@@ -170,7 +189,7 @@ class PdfControls(QObject):
         self.progress.show()
         self.footer.show()
         self.status.setText("Подготавливаем экспорт PDF…")
-        self.action.setEnabled(False)
+        self.update_actions()
         self.thread = PdfThread(self, jobs, replace)
         self.thread.workspace_id = workspace.id
         self.thread.progress.connect(self.show_progress)
@@ -183,27 +202,29 @@ class PdfControls(QObject):
         self.progress.setValue(index - 1)
 
     def record_results(self, results):
-        self.results = results
+        self.batches[self.thread.workspace_id].results = results
 
     def finished(self):
         assert self.thread.workspace_id == self.window.workspace.id
         self.thread.deleteLater()
         self.thread = None
-        counts = Counter(item.status for item in self.results)
+        self.show_workspace(self.window.workspace.id)
+        self.window.tabs.update_controls()
+
+    def display_results(self, results):
+        counts = Counter(item.status for item in results)
         self.status.setText(f"Создано PDF: {counts['created']} · Пропущено: {counts['skipped']} · Ошибок: {counts['error']}")
         self.progress.hide()
         self.details.setVisible(bool(counts["error"] or counts["skipped"]))
         self.open.show()
-        self.action.setEnabled(True)
-        self.window.tabs.update_controls()
 
     def show_details(self):
-        notes = [f"{item.source.name} — {item.detail}" for item in self.results if item.detail]
+        notes = [f"{item.source.name} — {item.detail}" for item in self.batch.results if item.detail]
         text = "\n".join(notes[:12])
         if len(notes) > 12:
             text += f"\nОстальные замечания ({len(notes) - 12}) указаны в журнале."
-        message(self.window, "Результаты создания PDF", text, error=any(item.status == "error" for item in self.results))
+        message(self.window, "Результаты создания PDF", text, error=any(item.status == "error" for item in self.batch.results))
 
     def open_folder(self):
-        if self.folder and not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.folder))):
+        if self.batch and not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.batch.folder))):
             message(self.window, "Папка для PDF", "Не удалось открыть папку с результатами.", error=True)

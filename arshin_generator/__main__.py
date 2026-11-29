@@ -17,7 +17,8 @@ from arshin_generator.arshin import Schema
 from arshin_generator.public_registry import check_connection
 from arshin_generator.storage import Storage, data_directory
 from arshin_generator.ui.common import message
-from arshin_generator.ui.dialogs import HistoryDialog, XmlDialog
+from arshin_generator.ui.dialogs import XmlPage
+from arshin_generator.ui.export_history import HistoryWindow
 from arshin_generator.ui.main import MainWindow
 from arshin_generator.ui.style import apply_theme
 
@@ -29,7 +30,7 @@ def main(argv=None):
     parser.add_argument("--smoke-pdf", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--check-connection", type=Path, help=argparse.SUPPRESS)
     service = parser.add_mutually_exclusive_group()
-    service.add_argument("--history", action="store_true", help="Открыть историю выгрузок и резервное копирование")
+    service.add_argument("--history", action="store_true", help="Открыть историю выгрузок")
     service.add_argument("--view-xml", type=Path, help="Открыть сохранённый XML")
     arguments = parser.parse_args(argv)
     if arguments.smoke_pdf:
@@ -86,9 +87,10 @@ def main(argv=None):
             message(None, "Запуск приложения", "Не удалось открыть папку данных или схему XML.\n" + str(exc), error=True)
         return 1
     if arguments.history or arguments.view_xml:
-        dialog = (HistoryDialog(None, storage, schema) if arguments.history else
-                  XmlDialog(None, [arguments.view_xml.resolve()], schema, {}))
-        dialog.exec()
+        dialog = (HistoryWindow(storage, schema) if arguments.history else
+                  XmlPage(None, [arguments.view_xml.resolve()], schema, {}))
+        dialog.show()
+        app.exec()
         lock.unlock()
         return 0
     window = MainWindow(storage, schema, online=not arguments.smoke_check)

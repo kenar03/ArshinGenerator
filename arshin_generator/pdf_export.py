@@ -146,8 +146,13 @@ def _staged_pdf(folder):
     try:
         yield temporary
     finally:
-        # A terminated Excel session can leave intermediate PDFs when printing multiple sheets.
-        for path in (temporary, *folder.glob(f"{temporary.stem}-sheet-*.pdf")):
+        # После прерывания Excel в папке могут остаться PDF отдельных листов.
+        try:
+            parts = list(folder.glob(f"{temporary.stem}-sheet-*.pdf"))
+        except OSError:
+            logging.exception("Не удалось получить список временных листов PDF")
+            parts = []
+        for path in (temporary, *parts):
             try:
                 path.unlink(missing_ok=True)
             except OSError:
@@ -155,13 +160,13 @@ def _staged_pdf(folder):
 
 
 def create_pdfs(jobs, *, replace_existing=False, progress=lambda *_: None, session_factory=None):
-    if session_factory is None:
-        from .excel_pdf import ExcelSession
-        session_factory = ExcelSession
     results = []
     session = None
     unavailable = None
     try:
+        if session_factory is None:
+            from .excel_pdf import ExcelSession
+            session_factory = ExcelSession
         for index, job in enumerate(jobs, 1):
             progress(job.source, index, len(jobs))
             if job.duplicate or (job.existing is not None and not replace_existing):
@@ -182,7 +187,7 @@ def create_pdfs(jobs, *, replace_existing=False, progress=lambda *_: None, sessi
                     if _file_id(job.source) != observed:
                         raise PdfError("Исходную книгу изменили во время обработки. Сохраните её и повторите экспорт.")
                     _publish(temporary, job)
-                results.append(PdfResult(job.source, "created"))
+                    results.append(PdfResult(job.source, "created"))
             except ExcelInterrupted as exc:
                 logging.warning("PDF %s: прерван сеанс Excel", job.source, exc_info=True)
                 results.append(PdfResult(job.source, "error", str(exc)))
@@ -200,7 +205,14 @@ def create_pdfs(jobs, *, replace_existing=False, progress=lambda *_: None, sessi
             except OSError:
                 logging.exception("Ошибка доступа к файлу или папке PDF %s", job.source)
                 results.append(PdfResult(job.source, "error", "Ошибка записи PDF. Проверьте папку и доступ к файлу."))
+    except Exception:
+        logging.exception("Сбой пакетного экспорта PDF")
+        results.extend(PdfResult(job.source, "error", "Экспорт PDF прерван. Подробности записаны в журнал.")
+                       for job in jobs[len(results):])
     finally:
         if session is not None:
-            session.close()
+            try:
+                session.close()
+            except Exception:
+                logging.exception("Ошибка при завершении сеанса печати Excel")
     return results

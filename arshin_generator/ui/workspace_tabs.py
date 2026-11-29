@@ -21,7 +21,7 @@ class WorkspaceTabs:
         self.layout.setSpacing(4)
         self.bar = QTabBar()
         self.bar.setExpanding(False)
-        self.bar.setUsesScrollButtons(False)
+        self.bar.setUsesScrollButtons(True)
         self.bar.setDrawBase(False)
         self.bar.setElideMode(Qt.TextElideMode.ElideRight)
         self.bar.setMovable(True)
@@ -36,7 +36,7 @@ class WorkspaceTabs:
         self.bar.tabMoved.connect(lambda *_: self.save())
         self.bar.customContextMenuRequested.connect(self.tab_menu)
         self.bar.tabBarDoubleClicked.connect(self.rename_tab)
-        self.layout.addWidget(self.bar)
+        self.layout.addWidget(self.bar, alignment=Qt.AlignmentFlag.AlignBottom)
         self.plus = QToolButton()
         self.plus.setText("+")
         self.plus.setAccessibleName("Создать вкладку")
@@ -134,6 +134,7 @@ class WorkspaceTabs:
         with QSignalBlocker(self.bar):
             self.bar.removeTab(self.index(identifier))
             del self.workspaces[identifier]
+            self.window.pdf.batches.pop(identifier, None)
             if not self.workspaces:
                 empty = Workspace(DEFAULT_TAB_TITLE)
                 self.workspaces[empty.id] = empty
