@@ -126,7 +126,6 @@ class Result:
     shared_issues: tuple[str, ...] = ()
     equipment_issues: tuple[str, ...] = ()
     registry_issues: tuple[str, ...] = ()
-    equipment_conflict: bool = False
     incomplete_measurements: bool = False
     registry_pending: bool = False
     equipment_resolutions: dict[Equipment, tuple[RegistryEntry, ...]] = field(default_factory=dict)
@@ -136,7 +135,7 @@ class Result:
 
     @property
     def status(self) -> str:
-        return REVIEW if self.data_issues else RECHECK if self.registry_pending else READY
+        return REVIEW if self.data_issues or self.registry_issues else RECHECK if self.registry_pending else READY
 
     @property
     def data_issues(self) -> tuple[str, ...]:
@@ -144,7 +143,7 @@ class Result:
 
     @property
     def blockers(self) -> tuple[str, ...]:
-        return self.data_issues + ((RECHECK,) if self.registry_pending else ())
+        return self.data_issues + self.registry_issues + ((RECHECK,) if self.registry_pending else ())
 
     @property
     def identity(self) -> tuple:

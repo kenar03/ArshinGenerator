@@ -1,4 +1,5 @@
 from collections import Counter
+from dataclasses import dataclass, field, replace
 import re
 
 from . import VERSION
@@ -39,6 +40,103 @@ def location(datum):
         what = "ячейки" if ":" in cell else "ячейку"
         return f" Проверьте лист «{sheet}», {what} {cell}."
     return f" Проверьте Excel ({datum.source})."
+
+
+def registry_inputs(protocol):
+    if protocol.error or not protocol.reader:
+        return "", None
+    number = protocol.fields.get("type_number", Datum(None, "")).value
+    when = iso_date(protocol.fields.get("verification_date", Datum(None, "")).value)
+    return (number if isinstance(number, str) and TYPE_NUMBER.fullmatch(number) else ""), when
+
+
+@dataclass
+class RegistryAssessment:
+    equipment: list[RegistryEntry] = field(default_factory=list)
+    resolutions: dict = field(default_factory=dict)
+    equipment_states: dict = field(default_factory=dict)
+    equipment_issues: tuple[str, ...] = ()
+    issues: tuple[str, ...] = ()
+    notices: tuple[str, ...] = ()
+    pending: bool = False
+    retryable: bool = False
+
+    def apply(self, records):
+        return [replace(record, equipment=self.equipment, equipment_resolutions=self.resolutions,
+                        equipment_issues=self.equipment_issues, registry_issues=self.issues,
+                        registry_pending=self.pending) for record in records]
+
+
+def assess_registry(protocol, registry, lookups, *, require_public=True, types=None):
+    if protocol.error or not protocol.reader:
+        return RegistryAssessment(notices=("Проверка ФИФ ОЕИ невозможна: книга не прочитана или её формат не распознан.",),
+                                  pending=True)
+    number, when = registry_inputs(protocol)
+    assessment = RegistryAssessment()
+    notices, issues, equipment_issues = [], [], []
+    if types is not None:
+        if not number:
+            notices.append("Тип СИ не проверен: нужен корректный регистрационный номер из Excel.")
+        elif (lookup := types.get(number)) is None:
+            notices.append(f"Нужна актуальная проверка типа СИ «{number}».")
+        elif lookup.retryable:
+            assessment.retryable = True
+            notices.append(lookup.issue)
+        elif not lookup.title:
+            issues.append(lookup.issue + location(protocol.fields.get("type_number")))
+
+    unavailable = Counter()
+    for item in protocol.equipment:
+        if not has_registry_identity(item):
+            assessment.equipment_states[item] = "Нет корректных реквизитов"
+            continue
+        if when is None:
+            assessment.equipment_states[item] = "Нет корректной даты"
+            continue
+        online = lookups.get(lookup_key(item, when.isoformat()))
+        if require_public and (online is None or online.retryable):
+            if online is None:
+                assessment.equipment_states[item] = "Не проверено"
+            else:
+                assessment.equipment_states[item] = "Не удалось проверить"
+                assessment.retryable = True
+                unavailable[online.message] += 1
+            continue
+        entries, error = resolve_many(item, registry, when, online, require_public=require_public)
+        assessment.resolutions[item] = tuple(entries)
+        if entries:
+            assessment.equipment.extend(entries)
+            assessment.equipment_states[item] = "Проверено"
+        else:
+            equipment_issues.append(equipment_diagnostic(item, error or "Не удалось подтвердить сведения"))
+            state = online.state if online else ""
+            assessment.equipment_states[item] = {"expired": "Срок истёк", "missing": "Нет записи"}.get(
+                state, "Не подтверждено")
+
+    states = assessment.equipment_states.values()
+    if require_public:
+        if not protocol.equipment:
+            notices.append("Средства поверки не проверены: в протоколе нет перечня.")
+        if "Нет корректных реквизитов" in states:
+            notices.append("Средства с неверными или неполными реквизитами не проверены. См. замечания к Excel.")
+        if "Нет корректной даты" in states:
+            notices.append("Средства поверки не проверены: нужна корректная дата поверки из Excel.")
+        if "Не проверено" in states:
+            notices.append("Нужна актуальная проверка сведений о средствах поверки.")
+        for reason, count in unavailable.items():
+            notices.append(f"Средства поверки ({count}): {reason.rstrip('.')}.")
+
+    identities = [
+        (e.category, e.type_number, e.registry_serial, e.identity_kind) if e.category == "mis"
+        else (e.category, e.identifier) for e in assessment.equipment
+    ]
+    if len(set(identities)) != len(identities):
+        issues.append("Несколько средств поверки сопоставлены с одной записью реестра.")
+    assessment.equipment_issues = tuple(dict.fromkeys(equipment_issues))
+    assessment.issues = tuple(dict.fromkeys([*issues, *equipment_issues]))
+    assessment.notices = tuple(dict.fromkeys(notices))
+    assessment.pending = bool(assessment.notices)
+    return assessment
 
 
 def _prepare(protocol, laboratory, confirmations):
@@ -101,6 +199,10 @@ def _prepare(protocol, laboratory, confirmations):
             issues.append(f"Отметьте используемые средства поверки знаком «+» в {field('equipment_list').source}.")
         else:
             issue("equipment_list", "В протоколе не указаны средства поверки.")
+    for item in protocol.equipment:
+        if not has_registry_identity(item):
+            issues.append(item.input_issue or
+                          f"Уточните реквизиты средства «{item.name or item.description}». Проверьте {item.source}.")
     for key, limit in {
         "type_number": 32, "modification": 128, "owner": 512, "method": 128,
         "metrologist": 128, "temperature": 128, "pressure": 128, "humidity": 128,
@@ -135,7 +237,7 @@ def valid_manufacture_year(value, when) -> bool:
 
 def check(protocols: list[Protocol], confirmations: dict, registry: list[RegistryEntry],
           lookups: dict | None = None, *, laboratory=None, check_registry=True,
-          require_public=False, type_issues=None, pending_types=()) -> list[Result]:
+          require_public=False) -> list[Result]:
     results = []
     lookups = lookups or {}
     for protocol in protocols:
@@ -146,42 +248,7 @@ def check(protocols: list[Protocol], confirmations: dict, registry: list[Registr
         if repeated and "Повтор заводского номера" not in protocol.serial_issue:
             numbers = ", ".join(repeated[:8]) + (f" и ещё {len(repeated) - 8}" if len(repeated) > 8 else "")
             issues.append(f"Повтор заводского номера в одном протоколе: {numbers}. Проверьте Таблицы!B19 и лист «Данные».")
-        equipment = []
-        equipment_resolutions = {}
-        equipment_issues = []
-        shared_registry_issues = []
-        equipment_conflict = False
-        registry_pending = shared.get("type_number", Datum(None, "")).value in pending_types
         when = iso_date(shared.get("verification_date", Datum(None, "")).value)
-        for item in protocol.equipment:
-            if not check_registry:
-                if not has_registry_identity(item):
-                    issues.append(item.input_issue or
-                                  f"Уточните реквизиты средства «{item.name or item.description}». Проверьте {item.source}.")
-                continue
-            online = lookups.get(lookup_key(item, when.isoformat() if when else ""))
-            if require_public and (online is None or online.retryable):
-                registry_pending = True
-                continue
-            entries, error = resolve_many(item, registry, when, online, require_public=require_public)
-            equipment_resolutions[item] = tuple(entries)
-            if entries:
-                equipment.extend(entries)
-            else:
-                equipment_issues.append(equipment_diagnostic(item, error or "Не удалось подтвердить сведения"))
-                equipment_conflict |= online is not None and not online.retryable
-        identities = [
-            (e.category, e.type_number, e.registry_serial, e.identity_kind) if e.category == "mis"
-            else (e.category, e.identifier) for e in equipment
-        ]
-        if len(set(identities)) != len(identities):
-            shared_registry_issues.append("Несколько средств поверки сопоставлены с одной записью реестра.")
-            equipment_conflict = True
-        number = shared.get("type_number", Datum(None, "")).value
-        type_issue = type_issues.get(number, "") if check_registry and type_issues else ""
-        if type_issue:
-            shared_registry_issues.append(type_issue + location(protocol.fields.get("type_number")))
-        registry_issues = tuple(dict.fromkeys(shared_registry_issues + equipment_issues))
 
         failing = sum(item.outcome == "fail" for item in protocol.instruments)
         all_passed = all(item.outcome == "pass" for item in protocol.instruments)
@@ -189,6 +256,7 @@ def check(protocols: list[Protocol], confirmations: dict, registry: list[Registr
             issues.append("Причина непригодности нужна для каждого из нескольких СИ." + location(protocol.fields.get("reasons")))
         if all_passed and shared.get("reasons") and shared["reasons"].value:
             issues.append("При положительном результате указана причина непригодности." + location(shared["reasons"]))
+        shared_issues = tuple(dict.fromkeys(issues))
         batch = []
         for instrument in protocol.instruments:
             fields = shared.copy()
@@ -202,11 +270,7 @@ def check(protocols: list[Protocol], confirmations: dict, registry: list[Registr
                 if previous and previous[0].get("sticker") == sticker.value:
                     fields["sticker"] = Datum(sticker.value, f"{sticker.source} · сохранена привязка к номеру СИ",
                                              sticker.raw)
-            result = Result(protocol, instrument, fields, equipment,
-                            shared_issues=tuple(dict.fromkeys(issues + list(registry_issues))),
-                            equipment_issues=tuple(dict.fromkeys(equipment_issues)), registry_issues=registry_issues,
-                            equipment_conflict=equipment_conflict, registry_pending=registry_pending,
-                            equipment_resolutions=equipment_resolutions)
+            result = Result(protocol, instrument, fields, shared_issues=shared_issues)
             if fields["manufacture_year"] != shared["manufacture_year"] and not valid_manufacture_year(
                 result.value("manufacture_year"), when
             ):
@@ -229,6 +293,8 @@ def check(protocols: list[Protocol], confirmations: dict, registry: list[Registr
         ):
             for result in batch:
                 result.issues.append("Один номер наклейки указан на партию приборов." + location(batch_sticker))
+        if check_registry:
+            batch = assess_registry(protocol, registry, lookups, require_public=require_public).apply(batch)
         results.extend(batch)
 
     stickers = Counter(result.value("sticker") for result in results

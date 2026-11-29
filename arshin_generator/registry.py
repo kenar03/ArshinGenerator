@@ -288,11 +288,12 @@ def _standards(item: Equipment, when: date, client: PublicClient) -> list[Equipm
 
 
 def has_registry_identity(item: Equipment) -> bool:
-    return bool(item.source_id and item.serial and item.name and (
-        item.category in {"mis", "mieta"} and
-        (TYPE_NUMBER.fullmatch(item.type_number) or
-         (item.category == "mieta" and MIETA_NUMBER.fullmatch(item.registration)))
-    ))
+    if item.input_issue or any(not value or value.startswith("#") or re.fullmatch(r"[-–—]+", value)
+                               for value in (item.source_id, item.serial, item.name)):
+        return False
+    if item.category == "mieta" and item.registration:
+        return bool(MIETA_NUMBER.fullmatch(item.registration))
+    return item.category in {"mis", "mieta"} and bool(TYPE_NUMBER.fullmatch(item.type_number))
 
 
 def lookup_equipment(item: Equipment, when: date, client: PublicClient | None = None) -> EquipmentLookup:

@@ -33,6 +33,8 @@ SAMPLE = MATERIALS / "П-Т1-з2-1260-26.xlsm"
 INCOMPLETE = MATERIALS / "П-Т1-з2-1261-26.xlsm"
 TEMPLATE = MATERIALS / "П-Т1-з2-!!!!!-26.xltm"
 JOURNAL = MATERIALS / "Журнал.xlsx"
+if not JOURNAL.is_file():
+    JOURNAL = MATERIALS / "Журнал регистрации поверок 2026 — этап 3.1.xlsm"
 XML_EXAMPLE = MATERIALS / "arshin_export_example.xml"
 REFERENCE_SCHEMA = ROOT / "arshin_generator" / "schemas" / "import.2022-12-21.xsd"
 SAMPLE_METHOD = "ГОСТ 8.461-2009 Термопреобразователи сопротивления из платины, меди и никеля. Методика поверки"

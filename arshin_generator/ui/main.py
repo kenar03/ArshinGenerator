@@ -1,5 +1,4 @@
 from collections import defaultdict
-from dataclasses import replace
 from datetime import date
 from getpass import getuser
 import logging
@@ -18,10 +17,9 @@ from PySide6.QtWidgets import (
 from .. import APP_NAME
 from ..arshin import automatic_paths, export, format_packets, split_paths
 from ..domain import CHECKING, CORRECTION, READY, RECHECK, UNVERIFIED
-from ..public_registry import TYPE_NUMBER
 from ..readers import EXTENSIONS, read_protocol
-from ..registry import has_registry_identity, iso_date, lookup_key, resolve_many
-from ..validation import check, empty_protocol_issues, location
+from ..registry import has_registry_identity, lookup_key, resolve_many
+from ..validation import assess_registry, check, empty_protocol_issues, registry_inputs
 from ..verification import RegistrySession
 from .common import apply_dialog_icon, button, fit_window, label, message, selected, table
 from .protocol_list import ProtocolCheckDelegate, ProtocolHeader, ProtocolTableModel
@@ -107,9 +105,7 @@ class MainWindow(QMainWindow):
         self.force_counts = None
         self.reload_notice_pending = False
         self.lookups = {}
-        self.type_titles = {}
-        self.type_issues = {}
-        self.retryable_types = set()
+        self.type_lookups = {}
         self.expiry_timer = QTimer(self)
         self.expiry_timer.setSingleShot(True)
         self.expiry_timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -314,41 +310,27 @@ class MainWindow(QMainWindow):
         self.confirmations = self.storage.confirmations()
         self.laboratory = self.storage.laboratory()
         local = check(self.protocols, self.confirmations, self.entries, laboratory=self.laboratory,
-                      check_registry=False, require_public=True)
+                      check_registry=False)
         self.local_group = defaultdict(list)
         for record in local:
             self.local_group[id(record.protocol)].append(record)
-        self.registry_protocols = [
-            p for p in self.protocols
-            if (records := self.local_group[id(p)]) and self.complete(p, records)
-        ]
-        self.type_only_protocols = [
-            p for p in self.protocols
-            if p.modification_issue and self.complete(p, self.local_group[id(p)], ignore=p.modification_issue)
-        ]
         self.source_issues = {id(p): empty_protocol_issues(p, self.laboratory, self.confirmations)
                               for p in self.protocols if not self.local_group[id(p)]}
         self.requests = {}
-        self.type_numbers = {p.fields["type_number"].value for p in self.type_only_protocols}
-        for protocol in self.registry_protocols:
-            requests, number = self.registry_keys(protocol)
-            self.requests.update(requests)
-            self.type_numbers.add(number)
+        self.type_numbers = set()
+        for protocol in self.protocols:
+            number, when = registry_inputs(protocol)
+            if number:
+                self.type_numbers.add(number)
+            if when:
+                day = when.isoformat()
+                self.requests.update((lookup_key(item, day), (item, when)) for item in protocol.equipment
+                                     if has_registry_identity(item))
 
     @staticmethod
-    def complete(protocol, records, *, ignore=None):
-        return not protocol.error and bool(records) and len(records) == protocol.declared and all(
-            all(issue == ignore for issue in result.blockers) for result in records
-        )
-
-    def registry_keys(self, protocol):
-        date_field = protocol.fields.get("verification_date")
-        when = iso_date(date_field.value) if date_field else None
-        type_field = protocol.fields.get("type_number")
-        number = str(type_field.value or "") if type_field else ""
-        requests = {lookup_key(item, when.isoformat()): (item, when) for item in protocol.equipment
-                    if has_registry_identity(item)} if when else {}
-        return requests, number if TYPE_NUMBER.fullmatch(number) else ""
+    def complete(protocol, records):
+        return (not protocol.error and bool(protocol.reader and records) and len(records) == protocol.declared
+                and not any(record.blockers for record in records))
 
     def schedule_expiry(self):
         self.expiry_timer.stop()
@@ -365,13 +347,7 @@ class MainWindow(QMainWindow):
             return False
         self.check_inputs()
         if force:
-            requests, type_numbers = {}, set()
-            for protocol in self.protocols:
-                if not protocol.error:
-                    equipment, number = self.registry_keys(protocol)
-                    requests.update(equipment)
-                    if number:
-                        type_numbers.add(number)
+            requests, type_numbers = self.requests, self.type_numbers
         else:
             if retry_failed:
                 retry = self.requests, self.type_numbers
@@ -390,8 +366,7 @@ class MainWindow(QMainWindow):
         self.lookup_thread.assessed.connect(self.accept_registry_checks)
         self.lookup_thread.finished.connect(self.registry_checks_finished)
         self.set_notice("Обновляем сведения в ФИФ ОЕИ…" if force else "Проверяем сведения в ФИФ ОЕИ…")
-        self.render()
-        self.checked.emit()
+        self.recheck(inputs_checked=True)
         self.lookup_thread.start()
         return True
 
@@ -437,29 +412,14 @@ class MainWindow(QMainWindow):
         if not inputs_checked:
             self.check_inputs()
         if self.online:
-            self.lookups, types = self.registry.snapshot(self.requests, self.type_numbers)
-            self.type_titles = {number: result.title for number, result in types.items() if result.title}
-            self.type_issues = {number: result.issue for number, result in types.items() if result.issue}
-            self.retryable_types = {number for number, result in types.items() if result.retryable}
-        type_issues = {number: issue for number, issue in self.type_issues.items()
-                       if number not in self.retryable_types and number not in self.type_titles}
-        pending_types = self.type_numbers - self.type_titles.keys() - type_issues.keys()
-        online = check(self.registry_protocols, self.confirmations, self.entries, self.lookups,
-                       laboratory=self.laboratory, require_public=True, type_issues=type_issues,
-                       pending_types=pending_types)
-        self.group = self.local_group.copy()
-        for protocol in self.registry_protocols:
-            self.group[id(protocol)] = []
-        for record in online:
-            self.group[id(record.protocol)].append(record)
-        for protocol in self.type_only_protocols:
-            field = protocol.fields["type_number"]
-            if issue := type_issues.get(field.value):
-                issue += location(field)
-                self.group[id(protocol)] = [
-                    replace(record, shared_issues=(*record.shared_issues, issue), registry_issues=(issue,))
-                    for record in self.local_group[id(protocol)]
-                ]
+            self.lookups, self.type_lookups = self.registry.snapshot(self.requests, self.type_numbers)
+        self.registry_assessments = {}
+        self.group = {}
+        for protocol in self.protocols:
+            key = id(protocol)
+            assessment = assess_registry(protocol, self.entries, self.lookups, types=self.type_lookups)
+            self.registry_assessments[key] = assessment
+            self.group[key] = assessment.apply(self.local_group[key])
         self.results = [record for protocol in self.protocols for record in self.group[id(protocol)]]
         self.render()
         self.schedule_expiry()
@@ -474,25 +434,20 @@ class MainWindow(QMainWindow):
     def can_refresh_for_export(self):
         return (
             self.online and not self.busy and bool(self.protocols)
-            and len(self.registry_protocols) == len(self.protocols)
-            and not self.type_issues.keys() - self.retryable_types
-            and not any(record.equipment_conflict for record in self.results)
+            and all(self.complete(p, self.local_group[id(p)]) for p in self.protocols)
+            and not any(assessment.issues for assessment in self.registry_assessments.values())
             and any(self.registry.pending(self.requests, self.type_numbers, (self.requests, self.type_numbers)))
         )
 
     def state(self, protocol, records):
         if self.busy:
             return CHECKING
-        if not self.complete(protocol, self.local_group[id(protocol)]):
-            return CORRECTION
-        if any(record.data_issues for record in records):
+        assessment = self.registry_assessments[id(protocol)]
+        if not self.complete(protocol, self.local_group[id(protocol)]) or assessment.issues:
             return CORRECTION
         if self.complete(protocol, records):
             return READY
-        requests, number = self.registry_keys(protocol)
-        if number in self.retryable_types or any(self.lookups[key].retryable for key in requests if key in self.lookups):
-            return UNVERIFIED
-        return RECHECK
+        return UNVERIFIED if assessment.retryable else RECHECK
 
     def update_marks(self):
         select_all = self.source.horizontalHeader().select_all
@@ -523,8 +478,8 @@ class MainWindow(QMainWindow):
                 if protocol.path == chosen.path:
                     self.source.selectRow(row)
                     break
-        screened = {id(protocol) for protocol in self.registry_protocols}
-        ready = sum(not record.blockers and id(record.protocol) in screened for record in self.results)
+        ready = sum(len(self.group[id(protocol)]) for protocol in self.protocols
+                    if self.complete(protocol, self.group[id(protocol)]))
         total = sum(len(protocol.instruments) for protocol in self.protocols)
         self.summary.setText(f"Протоколов {len(rows)}  ·  Приборов {total}  ·  Готово {ready}")
         self.empty.setVisible(not rows)

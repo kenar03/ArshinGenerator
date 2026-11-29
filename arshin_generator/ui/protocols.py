@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QComboBox, QDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLineEdit, QScrollArea, QSizePolicy,
     QVBoxLayout, QWidget,
 )
+from shiboken6 import isValid
 
 from ..arshin import result_values
 from ..confirmations import YEAR_SCOPE, individual_key, manufacture_year, protocol_key
@@ -91,6 +92,8 @@ def compact_table(box, headers, rows):
     view.verticalHeader().setMinimumSectionSize(view.fontMetrics().height() + 10)
 
     def adjust_table():
+        if not isValid(view) or not isValid(header):
+            return
         minimums = [header.sectionSizeHint(column) for column in range(len(headers))]
         share, extra = divmod(max(0, view.viewport().width() - sum(minimums)), len(headers))
         for column, width in enumerate(minimums):
@@ -217,14 +220,14 @@ class ProtocolDialog(QDialog):
         number = first.get("mitypeNumber")
         if not values and "type_number" in protocol.fields:
             number = protocol.fields["type_number"].value
-        if number and (name := self.window.type_titles.get(number)):
-            number = f"{number} · {name}"
+        if number and (official := self.window.type_lookups.get(number)) and official.title:
+            number = f"{number} · {official.title}"
         show_fields(box, ((TAGS["mitypeNumber"], number), (TAGS["modification"], first.get("modification"))))
 
         passed = sum("signPass" in value for value in values)
         failed = sum("reasons" in value for value in values)
         total = max(protocol.declared or 0, len(self.records))
-        problems = total - len(self.records) + sum(bool(r.data_issues) for r in self.records)
+        problems = total - len(self.records) + sum(bool(r.data_issues or r.registry_issues) for r in self.records)
         totals = f"Приборов: {total} · Пригодны: {passed} · Непригодны: {failed}"
         if problems:
             totals += f" · Проблемных: {problems}"
@@ -286,11 +289,10 @@ class ProtocolDialog(QDialog):
     def show_equipment(self, box, protocol):
         if not protocol.equipment:
             return
-        resolutions = self.records[0].equipment_resolutions if self.records else {}
+        assessment = self.window.registry_assessments[id(protocol)]
+        resolutions = assessment.resolutions
         checked = sum(bool(resolutions.get(item)) for item in protocol.equipment)
-        summary = (f"Средства поверки: проверено {checked} из {len(protocol.equipment)}" if
-                   resolutions or protocol in self.window.registry_protocols else "Средства поверки")
-        box.addWidget(section_label(summary))
+        box.addWidget(section_label(f"Средства поверки: проверено {checked} из {len(protocol.equipment)}"))
         grouped = {}
         for item in protocol.equipment:
             if entries := resolutions.get(item):
@@ -300,7 +302,7 @@ class ProtocolDialog(QDialog):
                     row = (item.name or entry.name, "" if inventory else entry.registry_serial, number, inventory, "Проверено")
                     grouped.setdefault(entry.category, []).append((entry, row))
             else:
-                status = "Не подтверждено" if item in resolutions or not item.category else "Не проверено"
+                status = assessment.equipment_states[item]
                 number = item.registration if item.category == "mieta" else item.type_number
                 row = (item.name or item.description, item.serial, number, "", status)
                 grouped.setdefault(item.category, []).append((item, row))
@@ -420,8 +422,11 @@ class ProtocolDialog(QDialog):
             issues[" ".join((f"{title.rstrip('.')}{detail}.", *hints))] = None
         if not self.records:
             issues.update(dict.fromkeys(self.window.source_issues.get(id(protocol), ())))
-        if issues:
-            box.addWidget(section_label("Что нужно исправить"))
-            box.addWidget(label("\n".join(f"• {issue}" for issue in issues)))
+        box.addWidget(section_label("Проверка протокола Excel"))
+        box.addWidget(label("\n".join(f"• {issue}" for issue in issues) or "Ошибок в протоколе Excel не обнаружено."))
         if protocol.notices:
             box.addWidget(label("\n".join(dict.fromkeys(protocol.notices))))
+        assessment = self.window.registry_assessments[id(protocol)]
+        registry = (*assessment.issues, *assessment.notices)
+        box.addWidget(section_label("Проверка ФИФ ОЕИ"))
+        box.addWidget(label("\n".join(f"• {issue}" for issue in registry) or "Сведения ФИФ ОЕИ подтверждены."))

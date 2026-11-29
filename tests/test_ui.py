@@ -32,7 +32,7 @@ from arshin_generator.ui.dialogs import HistoryDialog, XmlDialog
 from arshin_generator.ui.main import MainWindow
 from arshin_generator.ui.style import apply_theme
 from arshin_generator.ui.protocols import ProtocolDialog, serial_summary
-from arshin_generator.verification import RegistrySession
+from arshin_generator.verification import RegistrySession, TypeLookup
 from tests.test_workflow import INCOMPLETE, SAMPLE, SAMPLE_METHOD, equipment, fixture, sample_copy_with_kind, seed_lab
 from tests.test_public_registry import FixtureClient, etalon, mieta, registry_http
 
@@ -105,7 +105,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertIsNone(getattr(main, attribute))
 
     def verify_protocols(self, main):
-        main.type_titles = {"56560-14": "Термопреобразователи сопротивления"}
+        main.type_lookups = {"56560-14": TypeLookup(title="Термопреобразователи сопротивления")}
         main.lookups = {
             lookup_key(item, p.fields["verification_date"].value): EquipmentLookup("found", "", (
                 EquipmentCandidate(RegistryEntry(
@@ -332,16 +332,15 @@ class InterfaceTests(unittest.TestCase):
                 self.assertEqual(serial_summary(numbers), ", ".join(numbers[:3]) + " и ещё 1")
         self.assertEqual(serial_summary(["009W6", "010W6", "011W6", "012W6"]), "009W6–012W6 (4 прибора)")
 
-    def test_missing_fields_prevent_registry_search_and_corrected_book_replaces_row(self):
-        with TemporaryDirectory() as directory:
+    def test_missing_fields_and_measurements_allow_registry_checks_and_correction_reuses_cache(self):
+        with TemporaryDirectory() as directory, registry_http() as server:
             path = Path(directory)
             file = path / "Проверка.xlsx"
             fixture(file, "ТЕСТ-ПОВТОР", "001B6", complete=False, sticker="", owner="", method="")
-            main = self.window(path, online=True)
-            with patch("arshin_generator.ui.main.RegistryCheckThread") as search:
-                main.import_paths([file])
-                self.wait_for_import(main)
-                search.assert_not_called()
+            main = self.window(path, online=True, registry_session=RegistrySession(opener=server.opener))
+            main.import_paths([file])
+            self.wait_for_import(main)
+            self.assertEqual(sum(server.calls.values()), 3)
             self.assertFalse(main.export_btn.isEnabled())
             [record] = main.results
             self.assertTrue(record.incomplete_measurements)
@@ -349,20 +348,198 @@ class InterfaceTests(unittest.TestCase):
             self.assertIn("владельца", common)
             self.assertIn("Не указана методика поверки", common)
             self.assertIn("лист «Отчёт», ячейку A33", common)
+            self.assertTrue(record.equipment)
+            self.assertFalse(record.registry_issues or record.registry_pending)
             overview = ProtocolDialog(main, main.protocols[0])
             self.assertEqual(overview.findChildren(QLineEdit), [overview.year_input])
+            self.assertEqual(overview.equipment_models["mis"].rows[0][1][-1], "Проверено")
             overview.close()
 
             updated = fixture(file, "ТЕСТ-ПОВТОР", "001B6", sticker="")
             self.assertNotEqual(updated.digest, record.protocol.digest)
-            seed_lab(main.storage)
-            main.online = False
-            main.import_paths([file])
+            main.recheck_btn.click()
             self.wait_for_import(main)
             self.assertEqual([p.digest for p in main.protocols], [updated.digest])
-            self.assertEqual(len(main.registry_protocols), 1)
-            self.assertFalse(main.export_btn.isEnabled())  # MIT and equipment still need a live response.
+            self.assertEqual(sum(server.calls.values()), 3)
+            self.assertTrue(main.can_export)
             main.close()
+
+    def test_local_and_registry_diagnostics_show_partial_equipment_results(self):
+        def customize(book):
+            catalog, tables = book["Оборудование"], book["Таблицы"]
+            catalog["A2"], catalog["C2"] = "11111-11", "#N/A"
+            for row, fields in enumerate((
+                ("32777-06", "Эталон", "003342", "ФИФ без №"),
+                ("10000-10", "Просроченное средство", "002", "г/р"),
+                ("22222-22", "Средство без категории", "003", "неверно"),
+            ), 3):
+                number, name, serial, _ = fields
+                caption = f"{number} {name} № {serial}"
+                catalog.append((*fields, caption))
+                tables[f"A{row + 8}"] = caption
+
+        with TemporaryDirectory() as directory, registry_http() as server:
+            path = Path(directory)
+            main = self.window(path, online=True, registry_session=RegistrySession(opener=server.opener))
+            standard = mieta("41", "32777.06.2Р.01000001", "ГПС 1")
+            standard[1]["cresults"][0]["verification_date"] = "01.01.2026"
+            server.standards = [standard]
+            server.valid_until = "2026-01-01"
+            workbook = fixture(path / "both.xlsx", "Обе проверки", "001B6", owner="", complete=False,
+                               sticker="", customize=customize)
+            main.import_paths([workbook.path])
+            self.wait_for_import(main)
+            [record] = main.results
+            self.assertEqual({entry.category for entry in record.equipment}, {"mieta"})
+            self.assertIn("владельца", " ".join(record.data_issues))
+            self.assertNotIn("срок поверки средства истёк", " ".join(record.data_issues).lower())
+            self.assertIn("Срок поверки средства истёк", " ".join(record.registry_issues))
+            self.assertNotIn("владельца", " ".join(record.registry_issues))
+            self.assertEqual(len(main.requests), 2)
+            for prefix in ("/mit?number=56560-14", "/mieta?", "/vri?", "/vri/1-41"):
+                self.assertTrue(any(url.startswith(prefix) for url in server.calls), prefix)
+            self.assertFalse(any("11111-11" in url or "22222-22" in url for url in server.calls))
+            self.assertFalse(main.export_btn.isEnabled())
+            self.assertFalse(main.can_refresh_for_export())
+            dialog = ProtocolDialog(main)
+            labels = [widget.text() for widget in dialog.scroll.widget().findChildren(QLabel)]
+            excel = labels[labels.index("Проверка протокола Excel") + 1]
+            registry = labels[labels.index("Проверка ФИФ ОЕИ") + 1]
+            self.assertIn("незавершёнными измерениями: 1", excel)
+            self.assertIn("ячейку J24", excel)
+            self.assertIn("Оборудование!D5", excel)
+            self.assertIn("Срок поверки средства истёк", registry)
+            self.assertIn("с неверными или неполными реквизитами не проверены", registry)
+            self.assertIn("Средства поверки: проверено 1 из 4", labels)
+            self.assertEqual([row[-1] for _, row in dialog.equipment_models["mis"].rows],
+                             ["Нет корректных реквизитов", "Срок истёк"])
+            self.assertEqual(dialog.equipment_models["mieta"].rows[0][1][-1], "Проверено")
+            dialog.close()
+
+    def test_registry_queries_require_only_the_relevant_type_number_or_equipment_date(self):
+        with TemporaryDirectory() as directory, registry_http() as server:
+            path = Path(directory)
+            main = self.window(path, online=True, registry_session=RegistrySession(opener=server.opener))
+            file = path / "date.xlsx"
+            for day in (None, "не дата"):
+                with self.subTest(day=day):
+                    fixture(file, "Дата", "001B6", day=day, sticker="")
+                    main.import_paths([file])
+                    self.wait_for_import(main)
+                    self.assertFalse(main.requests)
+                    self.assertEqual(sum(server.calls.values()), 1)
+                    self.assertEqual(main.type_lookups["56560-14"].title, "Тип 56560-14")
+                    self.assertFalse(main.can_export)
+                    dialog = ProtocolDialog(main)
+                    texts = "\n".join(widget.text() for widget in dialog.scroll.widget().findChildren(QLabel))
+                    self.assertIn("Укажите корректную дату поверки", texts)
+                    self.assertIn("нужна корректная дата поверки из Excel", texts)
+                    self.assertEqual(dialog.equipment_models["mis"].rows[0][1][-1], "Нет корректной даты")
+                    dialog.close()
+
+            def invalid_type(book):
+                book["Таблицы"]["L27"] = "не номер"
+                book["Таблицы"]["C19"] = "не годны к применению"
+                book["Таблицы"]["B19"] = "ошибочный номер"
+
+            fixture(file, "Тип", "001B6", sticker="", customize=invalid_type)
+            main.import_paths([file])
+            self.wait_for_import(main)
+            self.assertFalse(main.type_numbers)
+            self.assertEqual([key[1] for key in main.requests], ["10000-10"])
+            self.assertEqual(sum(server.calls.values()), 3)
+            self.assertFalse(main.can_export)
+            [record] = main.results
+            self.assertEqual(len(record.equipment), 1)
+            self.assertIn("имеет неверный формат", " ".join(record.data_issues))
+            self.assertIn("заключения расходятся", " ".join(record.data_issues))
+            self.assertTrue(record.protocol.serial_issue)
+            dialog = ProtocolDialog(main)
+            texts = "\n".join(widget.text() for widget in dialog.scroll.widget().findChildren(QLabel))
+            self.assertIn("нужен корректный регистрационный номер из Excel", texts)
+            self.assertIn("Средства поверки: проверено 1 из 1", texts)
+            self.assertNotIn("Сведения ФИФ ОЕИ подтверждены", texts)
+            dialog.close()
+
+    def test_unreadable_files_are_excluded_but_recognized_protocol_without_records_is_checked(self):
+        def no_instruments(book):
+            book["Данные"]["D2"] = book["Данные"]["G2"] = None
+            book["Таблицы"]["B19"] = None
+
+        with TemporaryDirectory() as directory, registry_http() as server:
+            path = Path(directory)
+            main = self.window(path, online=True, registry_session=RegistrySession(opener=server.opener))
+            unsupported = fixture(path / "unsupported.xlsx", "Чужая книга", "001B6",
+                                  customize=lambda book: book.remove(book["Списки"]))
+            broken = path / "broken.xlsx"
+            broken.write_bytes(b"not a workbook")
+            main.import_paths([unsupported.path, broken])
+            self.wait_for_import(main)
+            self.assertFalse(server.calls)
+            self.assertFalse(main.requests or main.type_numbers or main.results)
+            for protocol in main.protocols:
+                dialog = ProtocolDialog(main, protocol)
+                texts = "\n".join(widget.text() for widget in dialog.scroll.widget().findChildren(QLabel))
+                self.assertIn("книга не прочитана или её формат не распознан", texts)
+                dialog.close()
+
+            workbook = fixture(path / "no-instruments.xlsx", "Без строк", "001B6", sticker="", owner="",
+                               customize=no_instruments)
+            main.import_paths([workbook.path])
+            self.wait_for_import(main)
+            self.assertEqual(sum(server.calls.values()), 3)
+            self.assertFalse(main.results or main.can_export or main.can_refresh_for_export())
+            dialog = ProtocolDialog(main, main.protocols[-1])
+            texts = "\n".join(widget.text() for widget in dialog.scroll.widget().findChildren(QLabel))
+            self.assertIn("Нет сохранённых групп измерений", texts)
+            self.assertIn("Укажите фактического владельца СИ", texts)
+            self.assertIn("Сведения ФИФ ОЕИ подтверждены", texts)
+            self.assertIn("Средства поверки: проверено 1 из 1", texts)
+            self.assertIsNone(dialog.instrument_model)
+            dialog.close()
+
+    def test_outage_does_not_hide_local_errors_or_offer_xml_export(self):
+        with TemporaryDirectory() as directory, registry_http() as server:
+            path = Path(directory)
+            main = self.window(path, online=True, registry_session=RegistrySession(opener=server.opener))
+            workbook = fixture(path / "offline.xlsx", "Нет связи", "001B6", owner="", sticker="")
+            server.response = lambda *_: (401, {})
+            main.import_paths([workbook.path])
+            self.wait_for_import(main)
+            [record] = main.results
+            self.assertIn("владельца", " ".join(record.data_issues))
+            self.assertFalse(record.registry_issues)
+            self.assertTrue(record.registry_pending)
+            self.assertFalse(main.export_btn.isEnabled())
+            self.assertFalse(main.can_refresh_for_export())
+            dialog = ProtocolDialog(main)
+            labels = [widget.text() for widget in dialog.scroll.widget().findChildren(QLabel)]
+            excel = labels[labels.index("Проверка протокола Excel") + 1]
+            registry = labels[labels.index("Проверка ФИФ ОЕИ") + 1]
+            self.assertIn("владельца", excel)
+            self.assertIn("Нет связи с ФИФ ОЕИ", registry)
+            self.assertNotIn("не найден", registry)
+            self.assertEqual(dialog.equipment_models["mis"].rows[0][1][-1], "Не удалось проверить")
+            dialog.close()
+
+    def test_duplicate_stickers_are_checked_across_ready_and_incomplete_protocols(self):
+        with TemporaryDirectory() as directory, registry_http() as server:
+            path = Path(directory)
+            main = self.window(path, online=True, registry_session=RegistrySession(opener=server.opener))
+            first = fixture(path / "first.xlsx", "Один", "001B6")
+            second = fixture(path / "second.xlsx", "Два", "002B6", owner="")
+            main.import_paths([first.path, second.path])
+            self.wait_for_import(main)
+            self.assertEqual(sum(server.calls.values()), 3)
+            self.assertEqual(len(main.results), 2)
+            for record in main.results:
+                self.assertIn("Один номер наклейки указан у нескольких результатов.", record.data_issues)
+                self.assertFalse(record.registry_issues or record.registry_pending)
+            self.assertFalse(main.can_export)
+            self.assertFalse(main.can_refresh_for_export())
+            with patch.object(main, "choose_xml_path") as chooser:
+                main.export_xml()
+                chooser.assert_not_called()
 
     def test_all_or_nothing_and_removal_using_button_and_delete(self):
         with TemporaryDirectory() as directory:
@@ -434,8 +611,7 @@ class InterfaceTests(unittest.TestCase):
             main.protocols = [p]
             self.verify_protocols(main)
             self.assertTrue(main.can_export)
-            main.type_titles.clear()
-            main.type_issues["56560-14"] = "В реестре не найден точный тип СИ 56560-14."
+            main.type_lookups["56560-14"] = TypeLookup(issue="В реестре не найден точный тип СИ 56560-14.")
             main.recheck()
             self.assertEqual(main.source_model.rows[0][1][-1], "Требуется исправление")
             type_dialog = ProtocolDialog(main, p)
@@ -444,7 +620,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertFalse(main.can_export)
             item = p.equipment[0]
             key = lookup_key(item, p.fields["verification_date"].value)
-            main.type_titles["56560-14"] = "Термопреобразователи сопротивления"
+            main.type_lookups["56560-14"] = TypeLookup(title="Термопреобразователи сопротивления")
             main.lookups[key] = EquipmentLookup("unavailable", "Не удалось подключиться к реестру")
             main.recheck()
             self.assertEqual(main.source_model.rows[0][1][-1], "Не удалось проверить")
@@ -454,28 +630,28 @@ class InterfaceTests(unittest.TestCase):
             texts = "\n".join(label.text() for label in dialog.findChildren(QLabel))
             self.assertIn("Средства поверки: проверено 0 из 1", texts)
             self.assertIn("Проверьте связь с ФИФ ОЕИ и нажмите «Перепроверить»", texts)
-            self.assertNotIn("Что нужно исправить", texts)
+            self.assertIn("Ошибок в протоколе Excel не обнаружено", texts)
+            self.assertNotIn("Сведения ФИФ ОЕИ подтверждены", texts)
             dialog.close()
             main.close()
 
     def test_incomplete_real_workbook_groups_measurements_and_short_settings(self):
         with TemporaryDirectory() as directory:
             path = Path(directory)
-            main = self.window(path, online=True)
+            main = self.window(path)
             seed_lab(main.storage)
-            with patch("arshin_generator.ui.main.RegistryCheckThread") as search:
-                main.import_paths([INCOMPLETE])
-                self.wait_for_import(main)
-                search.assert_not_called()
+            main.import_paths([INCOMPLETE])
+            self.wait_for_import(main)
+            self.verify_protocols(main)
             self.assertFalse(main.can_export)
             self.assertIsNone(main.settings_btn.menu())
             dialog = ProtocolDialog(main, main.protocols[0])
             detail = "\n".join(label.text() for label in dialog.findChildren(QLabel))
             self.assertEqual(detail.count("Приборов с незавершёнными измерениями: 25"), 1)
             self.assertIn("Приборов: 25 · Пригодны: 0 · Непригодны: 0 · Проблемных: 25", detail)
-            self.assertIn("Что нужно исправить", detail)
+            self.assertIn("Проверка протокола Excel", detail)
             self.assertNotIn("Готов к выгрузке", detail)
-            self.assertNotIn("Средства поверки: проверено", detail)
+            self.assertIn("Средства поверки: проверено 8 из 8", detail)
             self.assertIn("и ещё 21", detail)
             self.assertEqual(dialog.findChildren(QLineEdit), [dialog.year_input])
             dialog.close()
@@ -492,10 +668,9 @@ class InterfaceTests(unittest.TestCase):
             p = fixture(path / "other.xlsx", "ТЕСТ-ТИП", "009B6", model="ТСП-9204", sticker="", customize=customize)
             main.import_paths([p.path])
             self.wait_for_import(main)
-            [url] = server.calls
-            self.assertIn("/mit?number=34039-07", url)
-            self.assertEqual(sum(server.calls.values()), 1)
-            self.assertEqual(main.type_titles, {"34039-07": "Тип 34039-07"})
+            self.assertTrue(any("/mit?number=34039-07" in url for url in server.calls))
+            self.assertEqual(sum(server.calls.values()), 3)
+            self.assertEqual(main.type_lookups, {"34039-07": TypeLookup(title="Тип 34039-07")})
             self.assertFalse(main.export_btn.isEnabled())
             preview = ProtocolDialog(main)
             texts = "\n".join(label.text() for label in preview.findChildren(QLabel))
@@ -523,7 +698,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertIn("Для № 001B6 проверьте Данные!I2, Таблицы!C35:J36", texts)
             self.assertIn("Для № 002B6 проверьте Данные!I3, Таблицы!C37:J38", texts)
             self.assertNotIn("Печатная вместимость", texts)
-            self.assertEqual(texts.count("Что нужно исправить"), 1)
+            self.assertEqual(texts.count("Проверка протокола Excel"), 1)
             self.assertFalse(main.can_export)
             preview.close()
 
@@ -546,7 +721,7 @@ class InterfaceTests(unittest.TestCase):
             main.recheck()
             preview = ProtocolDialog(main)
             texts = "\n".join(label.text() for label in preview.findChildren(QLabel))
-            self.assertNotIn("Что нужно исправить", texts)
+            self.assertIn("Сведения ФИФ ОЕИ подтверждены", texts)
             self.assertEqual(preview.equipment_models["mis"].rows[0][1][-1], "Проверено")
             self.assertTrue(main.can_export)
 
@@ -557,7 +732,7 @@ class InterfaceTests(unittest.TestCase):
             for value in ("Учебное средство:", "ФИФ ОЕИ не подтвердил", "Оборудование!A2:E2"):
                 self.assertIn(value, texts)
             self.assertNotIn("(VRI", texts)
-            self.assertEqual(preview.equipment_models["mis"].rows[0][1][-1], "Не подтверждено")
+            self.assertEqual(preview.equipment_models["mis"].rows[0][1][-1], "Нет записи")
             self.assertFalse(main.can_export)
             preview.close()
 
@@ -620,7 +795,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertEqual(main.source_model.rows[1][1][-1], "Готов")
             details = ProtocolDialog(main, main.protocols[0])
             self.assertIn("Срок поверки средства истёк", "\n".join(label.text() for label in details.findChildren(QLabel)))
-            self.assertEqual(details.equipment_models["mis"].rows[0][1][-1], "Не подтверждено")
+            self.assertEqual(details.equipment_models["mis"].rows[0][1][-1], "Срок истёк")
             details.close()
 
     def test_expiry_is_passive_and_export_renews_only_stale_entries(self):
@@ -652,9 +827,9 @@ class InterfaceTests(unittest.TestCase):
             details = ProtocolDialog(main, main.protocols[0])
             texts = "\n".join(label.text() for label in details.scroll.widget().findChildren(QLabel))
             self.assertIn("Требуется повторная проверка", texts)
-            self.assertNotIn("ещё не проверен", texts)
+            self.assertIn("Нужна актуальная проверка типа СИ", texts)
             self.assertNotIn("Проблемных", texts)
-            self.assertNotIn("Что нужно исправить", texts)
+            self.assertIn("Ошибок в протоколе Excel не обнаружено", texts)
             details.close()
             self.assertEqual(main.expiry_timer.interval(), REGISTRY_TTL * 500)
             with patch.object(ProtocolDialog, "exec", return_value=0) as preview:
@@ -849,7 +1024,7 @@ class InterfaceTests(unittest.TestCase):
                     self.assertTrue(output.exists())
                     self.assertEqual(sum((server.calls - before).values()), 1)
 
-    def test_single_missing_excel_fields_block_before_any_http(self):
+    def test_single_missing_excel_fields_keep_blocking_export_with_confirmed_registry_results(self):
         with TemporaryDirectory() as directory, registry_http() as server:
             path = Path(directory)
             main = self.window(path, online=True, registry_session=RegistrySession(opener=server.opener))
@@ -865,7 +1040,8 @@ class InterfaceTests(unittest.TestCase):
                     self.assertIn(f"ячейку {cell}", "\n".join(label.text() for label in details.findChildren(QLabel)))
                     details.close()
                     self.assertFalse(main.can_export)
-                    self.assertFalse(server.calls)
+                    self.assertEqual(sum(server.calls.values()), 3)
+                    self.assertFalse(main.results[0].registry_pending or main.results[0].registry_issues)
 
     def test_preview_keeps_reader_name_and_uses_exported_modification(self):
         with TemporaryDirectory() as directory:
@@ -1324,7 +1500,7 @@ class InterfaceTests(unittest.TestCase):
             item = etalon()
             protocol.equipment = [item]
             main.protocols = [protocol]
-            main.type_titles["56560-14"] = "Термопреобразователи сопротивления"
+            main.type_lookups["56560-14"] = TypeLookup(title="Термопреобразователи сопротивления")
             day = date.fromisoformat(protocol.fields["verification_date"].value)
             first = ("41", "32777.06.2Р.01000001", "ГПС 1")
             second = ("42", "32777.06.2Р.01000002", "ГПС 2")
