@@ -1,7 +1,9 @@
 from getpass import getuser
 from pathlib import Path
 
-from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QLineEdit, QRadioButton, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QFileDialog, QFrame, QHBoxLayout, QLineEdit, QRadioButton, QScrollArea, QVBoxLayout, QWidget,
+)
 
 from ..laboratory import DEFAULT_FIELDS, LABORATORY_DEFAULTS, validate_defaults
 from .common import Fields, button, label, message
@@ -16,7 +18,11 @@ class SettingsPage(QWidget):
         self.xml_output = storage.xml_output()
         self.editor = Fields()
         outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.editor.form.setVerticalSpacing(16)
         scroll = QScrollArea()
+        scroll.setObjectName("settingsScroll")
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setWidgetResizable(True)
         scroll.setWidget(self.editor)
         outer.addWidget(scroll, 1)

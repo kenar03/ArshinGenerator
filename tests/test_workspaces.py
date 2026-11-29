@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import QEventLoop, QTimer, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QInputDialog
+from PySide6.QtWidgets import QApplication, QLabel, QInputDialog, QToolButton
 
 from arshin_generator.arshin import NS, Schema, open_xml
 from arshin_generator.domain import Datum, Protocol, RECHECK
@@ -143,6 +143,40 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(main.workspace.id, identifier)
             self.assertEqual(bar.currentIndex(), index)
         self.assertLessEqual(bar.width(), main.width() - 32)
+
+    def test_tabs_reachable_via_qt_scroll_buttons_when_narrow(self):
+        main = self.window()
+        for _ in range(15):
+            main.tabs.new_tab()
+        main.resize(680, 440)
+        main.show()
+        self.app.processEvents()
+        bar = main.tabs.bar
+        buttons = bar.findChildren(QToolButton)
+        left = next(button for button in buttons if "Scroll Left" in button.accessibleName())
+        right = next(button for button in buttons if "Scroll Right" in button.accessibleName())
+
+        for _ in range(bar.count() + 2):
+            if not left.isEnabled():
+                break
+            QTest.mouseClick(left, Qt.MouseButton.LeftButton)
+            self.app.processEvents()
+        first = bar.tabRect(0)
+        QTest.mouseClick(bar, Qt.MouseButton.LeftButton, pos=first.center())
+        self.app.processEvents()
+        self.assertEqual(bar.currentIndex(), 0)
+        self.assertEqual(main.workspace.id, bar.tabData(0))
+
+        for _ in range(bar.count() + 2):
+            if not right.isEnabled():
+                break
+            QTest.mouseClick(right, Qt.MouseButton.LeftButton)
+            self.app.processEvents()
+        last = bar.tabRect(bar.count() - 1)
+        QTest.mouseClick(bar, Qt.MouseButton.LeftButton, pos=last.center())
+        self.app.processEvents()
+        self.assertEqual(bar.currentIndex(), bar.count() - 1)
+        self.assertEqual(main.workspace.id, bar.tabData(bar.count() - 1))
 
     def test_pdf_results_are_independent_per_tab_and_cleaned_on_close(self):
         main = self.window()

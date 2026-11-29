@@ -30,6 +30,7 @@ STYLE = f"""
 QWidget {{ font: 10pt "Segoe UI"; }}
 QMainWindow, QDialog, QScrollArea {{ background: {CANVAS}; color: {INK}; }}
 QScrollArea {{ border: 1px solid {BORDER}; }}
+QScrollArea#settingsScroll {{ border: 0; }}
 QLabel#heading {{ color: {INK}; font-size: 12pt; font-weight: 600; }}
 QLabel#muted {{ color: {MUTED}; }}
 QFrame#tabLine {{ background: {BORDER}; }}
@@ -45,20 +46,23 @@ QPushButton:hover, QToolButton:hover {{
 QPushButton:pressed, QToolButton:pressed {{ background: {SELECTION}; }}
 QPushButton:focus, QToolButton:focus, QPushButton:default {{ border-color: {FOCUS}; }}
 QPushButton#primary, QToolButton#primary {{
-    color: {SURFACE}; background: {ACCENT}; border-color: {ACCENT}; font-weight: 600;
+    color: {SURFACE}; background: {ACCENT}; border-color: {ACCENT};
 }}
 QPushButton#primary:hover, QToolButton#primary:hover {{ background: {ACCENT_HOVER}; }}
 QPushButton#primary:pressed, QToolButton#primary:pressed {{ background: {ACCENT_PRESSED}; }}
 QPushButton#primary:focus, QToolButton#primary:focus {{ border-color: {SURFACE}; outline: 1px solid {FOCUS}; }}
-QToolButton#primary {{ padding-right: 21px; }}
-QToolButton#primary::menu-button {{ width: 16px; border-left: 1px solid #6d87a2; }}
-QToolButton#primary::menu-arrow {{ width: 8px; height: 6px; }}
+QToolButton#primary {{ padding-right: 6px; }}
+QToolButton#menuButton::menu-button, QToolButton#primary::menu-button {{
+    width: 18px; border-left: 1px solid {BORDER};
+}}
+QToolButton#primary::menu-button {{ border-left: 1px solid #6d87a2; }}
+QToolButton::menu-indicator {{ width: 10px; height: 10px; subcontrol-origin: padding; subcontrol-position: center; }}
 QToolButton#pdfAction, QToolButton#pdfMenu {{
-    color: {SURFACE}; background: {PDF_ACCENT}; border-color: {PDF_ACCENT}; font-weight: 600;
+    color: {SURFACE}; background: {PDF_ACCENT}; border-color: {PDF_ACCENT};
 }}
 QToolButton#pdfAction {{ border-top-right-radius: 0; border-bottom-right-radius: 0; }}
 QToolButton#pdfMenu {{ border-left: 1px solid #60927d; border-top-left-radius: 0; border-bottom-left-radius: 0;
-    padding: 5px 2px; }}
+    padding: 5px 4px; min-width: 18px; max-width: 22px; }}
 QToolButton#pdfMenu::menu-indicator {{ image: none; }}
 QToolButton#pdfAction:hover, QToolButton#pdfMenu:hover {{ background: {PDF_HOVER}; }}
 QToolButton#pdfAction:pressed, QToolButton#pdfMenu:pressed {{ background: {PDF_PRESSED}; }}

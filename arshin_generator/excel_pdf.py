@@ -143,9 +143,12 @@ def user_message(stage, hr, registered=True):
 
 def stage_failure(stage, exc):
     log_com_failure(stage, exc)
-    if hresult_of(exc) in LOST_HRESULTS:
+    hr = hresult_of(exc)
+    if hr == RPC_E_SERVERFAULT:
+        raise ExcelInterrupted("Сбой COM-сервера Excel. Сеанс печати будет перезапущен.") from exc
+    if hr in LOST_HRESULTS:
         raise ExcelInterrupted("Потеряна связь с Excel. Сеанс печати будет перезапущен.") from exc
-    raise PdfError(user_message(stage, hresult_of(exc))) from exc
+    raise PdfError(user_message(stage, hr)) from exc
 
 
 def excel_process_handle(app, win32api, win32process, existing):

@@ -1020,6 +1020,56 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(backups[0].read_bytes(), b"previous contents")
         self.assertEqual([entry for entry in self.root.glob(".arshin-*") if entry.is_dir()], [])
 
+    def test_permission_error_during_rollback_keeps_original_backup(self):
+        protocol = fixture(self.root / "one.xlsx", "ТЕСТ-ОТКАТ-ДОСТУП", "034C6")
+        self.storage.save_equipment(equipment())
+        seed_lab(self.storage)
+        packets = format_packets(self.checked(protocol), self.schema)
+        path = self.root / "Выбранный файл.xml"
+        path.write_bytes(b"previous contents")
+        original_replace = Path.replace
+
+        def fail_for_backup(instance, target):
+            if instance.name.startswith(".arshin-original-"):
+                raise PermissionError("нет доступа")
+            return original_replace(instance, target)
+
+        with patch.object(Path, "replace", fail_for_backup), \
+                patch.object(self.storage, "record_export", side_effect=sqlite3.OperationalError("disk")):
+            with self.assertRaises(RollbackError) as caught:
+                export(packets, self.schema, [path], self.storage, "Тест", overwrite=path.stat())
+        self.assertIn("Сохранённый оригинал", str(caught.exception))
+        backups = list(self.root.glob(".arshin-original-*.bak"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), b"previous contents")
+        self.assertTrue(path.is_file())
+        self.assertEqual(self.storage.history(), [])
+
+    def test_compound_rollback_continues_after_one_file_failure(self):
+        first = fixture(self.root / "first.xlsx", "ТЕСТ-СОСТАВ-1", "034C6")
+        second = fixture(self.root / "second.xlsx", "ТЕСТ-СОСТАВ-2", "035C6", sticker="01234567891")
+        self.storage.save_equipment(equipment())
+        seed_lab(self.storage)
+        results = self.checked(first, second)
+        packets = format_packets(results, self.schema,
+                                 max(len(format_packets([r], self.schema)[0][0]) for r in results))
+        paths = [self.root / "Пакет_001.xml", self.root / "Пакет_002.xml"]
+        original_unlink = Path.unlink
+
+        def fail_for_first(instance, missing_ok=False):
+            if instance == paths[0]:
+                raise PermissionError("нет доступа")
+            return original_unlink(instance, missing_ok=missing_ok)
+
+        with patch.object(Path, "unlink", fail_for_first), \
+                patch.object(self.storage, "record_export", side_effect=sqlite3.OperationalError("disk")):
+            with self.assertRaises(RollbackError) as caught:
+                export(packets, self.schema, paths, self.storage, "Тест")
+        self.assertIn(str(paths[0]), str(caught.exception))
+        self.assertTrue(paths[0].is_file())
+        self.assertFalse(paths[1].exists())
+        self.assertEqual(self.storage.history(), [])
+
     def test_successful_export_leaves_no_temporary_artifacts(self):
         protocol = fixture(self.root / "one.xlsx", "ТЕСТ-УСПЕХ", "034C6")
         self.storage.save_equipment(equipment())

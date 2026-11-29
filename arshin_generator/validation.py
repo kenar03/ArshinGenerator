@@ -2,7 +2,6 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 import re
 
-from . import VERSION
 from .confirmations import get_confirmation, manufacture_year
 from .domain import Datum, Protocol, RegistryEntry, Result, duplicate_serials
 from .laboratory import LABORATORY_DEFAULTS, apply_defaults
@@ -10,7 +9,7 @@ from .normalization import metrologist
 from .public_registry import TYPE_NUMBER
 from .registry import equipment_diagnostic, has_registry_identity, iso_date, lookup_key, resolve_many
 
-RULES = VERSION
+RULES = "2.6.0"
 INVALID_STICKER = "Указанный номер наклейки должен содержать не более 128 символов, допустимых в XML."
 INVALID_YEAR = "Год изготовления должен состоять из четырёх цифр и не превышать год поверки."
 XML_FORBIDDEN = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")

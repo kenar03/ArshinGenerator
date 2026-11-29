@@ -208,6 +208,17 @@ class ComContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ExcelInterrupted, "Связь с Excel прервалась"):
             session._receive(5)
 
+    def test_diagnostics_do_not_extend_receive_deadline(self):
+        session = ExcelSession.__new__(ExcelSession)
+        session.connection = Mock()
+        session.connection.poll.return_value = True
+        session.connection.recv.return_value = ("diagnostic", logging.INFO, "сообщение")
+        clock = [0.0, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08]
+        with patch("arshin_generator.excel_pdf.monotonic", side_effect=clock):
+            with self.assertRaisesRegex(ExcelInterrupted, "не ответил"):
+                session._receive(0.05)
+        self.assertEqual(session.connection.recv.call_count, 3)
+
 
 class ComError(Exception):
     """Подставная COM-ошибка с полем hresult, как у pywintypes.com_error."""
@@ -330,7 +341,7 @@ class ComDiagnosticsTests(unittest.TestCase):
             stage_failure("экспорт PDF", ComError(RPC_E_DISCONNECTED))
         with self.assertRaisesRegex(PdfError, "занят"):
             stage_failure("запуск COM", ComError(RPC_E_SERVERCALL_RETRYLATER))
-        with self.assertRaisesRegex(PdfError, "Сбой COM-сервера"):
+        with self.assertRaisesRegex(ExcelInterrupted, "Сбой COM-сервера"):
             stage_failure("запуск COM", ComError(RPC_E_SERVERFAULT))
         self.assertIn(RPC_E_DISCONNECTED, LOST_HRESULTS)
         self.assertIn(RPC_E_SERVERCALL_RETRYLATER, BUSY_HRESULTS)

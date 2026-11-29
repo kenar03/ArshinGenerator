@@ -42,7 +42,8 @@ class WorkspaceTabs:
         self.plus.setAccessibleName("Создать вкладку")
         self.plus.setToolTip("Создать вкладку")
         self.plus.clicked.connect(lambda: self.new_tab())
-        self.layout.addWidget(self.plus)
+        self.plus.setFixedHeight(max(self.bar.sizeHint().height(), self.plus.sizeHint().height()))
+        self.layout.addWidget(self.plus, alignment=Qt.AlignmentFlag.AlignBottom)
         self.layout.addStretch(1)
 
     def load(self):

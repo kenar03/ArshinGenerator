@@ -44,6 +44,8 @@ class PdfControls(QObject):
         self.arrow = QToolButton()
         self.arrow.setObjectName("pdfMenu")
         self.arrow.setArrowType(Qt.ArrowType.DownArrow)
+        self.arrow.setMinimumWidth(18)
+        self.arrow.setMaximumWidth(22)
         self.arrow.setAccessibleName("Выбор протоколов для PDF")
         self.arrow.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.buttons = QHBoxLayout()

@@ -6,7 +6,7 @@ from PySide6.QtCore import QDate, QModelIndex, Signal, QSignalBlocker, QTimer, Q
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QComboBox, QDateEdit, QHBoxLayout, QLineEdit, QPlainTextEdit, QSplitter,
-    QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QMainWindow, QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .. import readers
@@ -108,7 +108,7 @@ class HistoryPage(Page):
         self.timer.timeout.connect(self.load_page)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setContentsMargins(*(0, 0, 0, 0) if isinstance(parent, QMainWindow) else (18, 16, 18, 16))
         self.search = QLineEdit()
         self.search.setAccessibleName("Поиск по истории экспорта")
         self.search.setPlaceholderText("Номер протокола, заводской номер, тип СИ, имя файла или номер пакета…")
