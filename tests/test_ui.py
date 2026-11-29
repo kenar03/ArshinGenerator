@@ -1426,6 +1426,87 @@ class InterfaceTests(unittest.TestCase):
             self.assertIn("XML сформирован", events)
             history.shutdown()
 
+    def test_single_window_navigation_preserves_protocol_state_without_reread(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            main = self.window(path)
+            protocol = fixture(path / "one.xlsx", "ТЕСТ-НАВИГАЦИЯ", "001B6", sticker="")
+            main.protocols = [protocol]
+            self.verify_protocols(main)
+            main.search_input.setText("001B6")
+            main.status_filter.setCurrentIndex(main.status_filter.findData("ready"))
+            main.source.selectRow(0)
+            main.source_model.set_marks({protocol.path})
+
+            main.history_btn.click()
+            self.assertIs(main.pages.currentWidget(), main.history_page)
+            self.assertTrue(main.history_btn.isChecked())
+            self.assertFalse(main.protocols_btn.isChecked())
+            with patch("arshin_generator.ui.main.read_protocol") as reader:
+                main.protocols_btn.click()
+            reader.assert_not_called()
+            self.assertIs(main.pages.currentWidget(), main.protocol_page)
+            self.assertTrue(main.protocols_btn.isChecked())
+            self.assertFalse(main.history_btn.isChecked())
+            self.assertEqual(main.search_input.text(), "001B6")
+            self.assertEqual(main.status_filter.currentData(), "ready")
+            self.assertEqual(main.source_model.marked_paths, {protocol.path})
+            self.assertEqual(main.source.currentIndex().row(), 0)
+
+            main.source.doubleClicked.emit(main.source_model.index(0, 1))
+            self.assertIsInstance(main.pages.currentWidget(), ProtocolPage)
+            main.pages.currentWidget().back.emit()
+            self.app.processEvents()
+            self.assertIs(main.pages.currentWidget(), main.protocol_page)
+
+    def test_settings_unsaved_warning_keeps_or_discards_changes(self):
+        with TemporaryDirectory() as directory:
+            main = self.window(Path(directory))
+            main.settings_btn.click()
+            settings = main.settings_page
+            self.assertIsNotNone(settings)
+            settings.editor.controls["sign_cipher"].setText("ХХ")
+            self.assertTrue(settings.dirty())
+            with patch("arshin_generator.ui.main.message", return_value=False) as prompt:
+                main.protocols_btn.click()
+                prompt.assert_called_once()
+            self.assertIs(main.settings_page, settings)
+            self.assertIs(main.pages.currentWidget(), settings)
+            self.assertTrue(main.settings_btn.isChecked())
+            with patch("arshin_generator.ui.main.message", return_value=True):
+                main.protocols_btn.click()
+            self.assertIsNone(main.settings_page)
+            self.assertIs(main.pages.currentWidget(), main.protocol_page)
+            self.assertTrue(main.protocols_btn.isChecked())
+            self.assertFalse(main.settings_btn.isChecked())
+
+    def test_split_pdf_button_states_and_menu_on_empty_tab(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            main = self.window(root)
+            self.assertFalse(main.pdf.action.isEnabled())
+            self.assertTrue(main.pdf.arrow.isEnabled())
+
+            protocol = fixture(root / "one.xlsx", "ТЕСТ-PDF", "001B6")
+            files = [protocol.path]
+            with patch.object(main, "choose_input_files", return_value=files), \
+                    patch.object(main.pdf, "destination", return_value=None) as destination:
+                main.pdf.arrow.menu().actions()[0].trigger()
+                destination.assert_called_once()
+                self.assertIsNone(main.pdf.thread)
+
+            main.protocols = [protocol]
+            main.recheck()
+            self.assertTrue(main.pdf.action.isEnabled())
+            self.assertTrue(main.pdf.arrow.isEnabled())
+            main.pdf.thread = object()
+            try:
+                main.pdf.update_actions()
+                self.assertFalse(main.pdf.action.isEnabled())
+                self.assertFalse(main.pdf.arrow.isEnabled())
+            finally:
+                main.pdf.thread = None
+
     def test_import_audit_failure_keeps_queue_and_database_consistent(self):
         with TemporaryDirectory() as directory:
             path = Path(directory)

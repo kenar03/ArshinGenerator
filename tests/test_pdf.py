@@ -1,5 +1,8 @@
 from hashlib import sha256
+import logging
+import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -8,10 +11,12 @@ from unittest.mock import Mock, patch
 from pypdf import PdfWriter
 
 from arshin_generator.domain import PdfError
-from arshin_generator.excel_pdf import (CO_E_CLASSSTRING, CO_E_SERVER_EXEC_FAILURE, ExcelSession,
-                                        PROCESS_TERMINATE_AND_WAIT, RPC_E_CALL_REJECTED, RPC_E_DISCONNECTED,
+from arshin_generator.excel_pdf import (BUSY_HRESULTS, CO_E_CLASSSTRING, CO_E_SERVER_EXEC_FAILURE, ExcelSession,
+                                        LOST_HRESULTS, PROCESS_TERMINATE_AND_WAIT, REGDB_E_CLASSNOTREG,
+                                        RPC_E_CALL_REJECTED, RPC_E_DISCONNECTED, RPC_E_SERVERCALL_RETRYLATER,
+                                        RPC_E_SERVERFAULT, RPC_S_CALL_FAILED, RPC_S_SERVER_UNAVAILABLE,
                                         excel_process_handle, excel_registry_info, hresult_of, render_workbook,
-                                        user_message, windows_platform)
+                                        stage_failure, user_message, windows_platform)
 from arshin_generator.pdf_export import ExcelInterrupted, ExcelUnavailable, create_pdfs, plan_pdf, verify_pdf
 from arshin_generator.readers.rtd_print import prepare_pdf
 from tests.test_workflow import fixture
@@ -116,6 +121,29 @@ class BatchTests(unittest.TestCase):
         write_pdf(invalid, pages=2)
         verify_pdf(invalid)
 
+    def test_unexpected_failure_preserves_completed_jobs_and_marks_the_rest(self):
+        first = self.book("a.xlsx")
+        second = self.book("b.xlsx")
+        third = self.book("c.xlsx")
+        jobs = plan_pdf([first, second, third], self.destination)
+        session = Mock()
+
+        def render(version, source, temporary):
+            if source == first:
+                write_pdf(temporary)
+            elif source == second:
+                raise RuntimeError("внезапный сбой")
+            else:
+                write_pdf(temporary)
+
+        session.render.side_effect = render
+        with self.assertLogs(level="ERROR"):
+            results = create_pdfs(jobs, session_factory=lambda: session)
+        self.assertEqual([item.status for item in results], ["created", "error", "error"])
+        self.assertEqual({p.name for p in self.destination.iterdir()}, {first.stem + ".pdf"})
+        self.assertTrue(all("Экспорт PDF прерван" in item.detail for item in results[1:]))
+        session.close.assert_called_once()
+
 
 class ComContractTests(unittest.TestCase):
     def test_workbook_opens_readonly_and_uses_only_adapter_sheets(self):
@@ -156,6 +184,29 @@ class ComContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ExcelInterrupted, "не ответил"):
             session.render("rtd-v1", Path("input.xlsm"), Path("output.pdf"))
         session.close.assert_called_once_with(force=True)
+
+    def test_receive_skips_consecutive_diagnostics_without_extending_timeout(self):
+        session = ExcelSession.__new__(ExcelSession)
+        session.connection = Mock()
+        session.connection.poll.side_effect = [True, True, True]
+        session.connection.recv.side_effect = [
+            ("diagnostic", logging.INFO, "сообщение 1"),
+            ("diagnostic", logging.WARNING, "сообщение 2"),
+            ("ready", "", ""),
+        ]
+        with patch("arshin_generator.excel_pdf.logger.log") as log:
+            reply = session._receive(5)
+        self.assertEqual(reply, ("ready", "", ""))
+        self.assertEqual(log.call_count, 2)
+        self.assertEqual(log.call_args_list[0][0][:2], (logging.INFO, "%s"))
+
+    def test_receive_reports_unexpected_child_exit(self):
+        session = ExcelSession.__new__(ExcelSession)
+        session.connection = Mock()
+        session.connection.poll.return_value = True
+        session.connection.recv.side_effect = EOFError
+        with self.assertRaisesRegex(ExcelInterrupted, "Связь с Excel прервалась"):
+            session._receive(5)
 
 
 class ComError(Exception):
@@ -243,6 +294,52 @@ class ComDiagnosticsTests(unittest.TestCase):
             winreg.KEY_WOW64_32KEY = 2
             winreg.OpenKey.side_effect = OSError()
             self.assertEqual(excel_registry_info(), {})
+
+    def test_registry_info_reads_versioned_progid_and_both_views(self):
+        fake_key = Mock()
+        with patch("arshin_generator.excel_pdf.winreg") as winreg:
+            winreg.HKEY_CLASSES_ROOT = "HKCR"
+            winreg.KEY_WOW64_64KEY = 4
+            winreg.KEY_READ = 1
+            winreg.KEY_WOW64_32KEY = 2
+            winreg.OpenKey.return_value.__enter__.return_value = fake_key
+            # CurVer есть, но CLSID под Excel.Application отсутствует — берётся ProgID версии.
+            winreg.QueryValueEx.side_effect = [("Excel.Application.16", None), ("", None),
+                                               ("{CLSID-versioned}", None),
+                                               (r"C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE", None)]
+            info = excel_registry_info()
+        self.assertEqual(info["ProgID"], "Excel.Application.16")
+        self.assertEqual(info["CLSID"], "{CLSID-versioned}")
+        self.assertIn("EXCEL.EXE", info["LocalServer32"])
+
+    def test_hresult_hex_values_and_stage_classification(self):
+        expected = {
+            CO_E_CLASSSTRING: "0x800401F3",
+            REGDB_E_CLASSNOTREG: "0x80040154",
+            CO_E_SERVER_EXEC_FAILURE: "0x80080005",
+            RPC_E_CALL_REJECTED: "0x80010001",
+            RPC_E_SERVERCALL_RETRYLATER: "0x8001010A",
+            RPC_E_SERVERFAULT: "0x80010105",
+            RPC_E_DISCONNECTED: "0x80010108",
+            RPC_S_SERVER_UNAVAILABLE: "0x800706BA",
+            RPC_S_CALL_FAILED: "0x800706BE",
+        }
+        for hr, hexa in expected.items():
+            self.assertEqual(f"0x{hr & 0xFFFFFFFF:08X}", hexa)
+        with self.assertRaisesRegex(ExcelInterrupted, "перезапущен"):
+            stage_failure("экспорт PDF", ComError(RPC_E_DISCONNECTED))
+        with self.assertRaisesRegex(PdfError, "занят"):
+            stage_failure("запуск COM", ComError(RPC_E_SERVERCALL_RETRYLATER))
+        with self.assertRaisesRegex(PdfError, "Сбой COM-сервера"):
+            stage_failure("запуск COM", ComError(RPC_E_SERVERFAULT))
+        self.assertIn(RPC_E_DISCONNECTED, LOST_HRESULTS)
+        self.assertIn(RPC_E_SERVERCALL_RETRYLATER, BUSY_HRESULTS)
+
+    @unittest.skipUnless(os.name == "nt", "требуется Windows")
+    def test_missing_pywin32_component_reports_export_reinstall(self):
+        with patch.dict(sys.modules, {"win32api": None}):
+            with self.assertRaisesRegex(ExcelUnavailable, "Компоненты автоматизации Excel недоступны"):
+                ExcelSession()
 
     def test_windows_platform_is_a_description(self):
         self.assertIsInstance(windows_platform(), str)

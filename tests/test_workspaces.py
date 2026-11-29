@@ -10,16 +10,17 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QInputDialog
 
 from arshin_generator.arshin import NS, Schema, open_xml
-from arshin_generator.domain import Datum, RECHECK
+from arshin_generator.domain import Datum, Protocol, RECHECK
 from arshin_generator.pdf_export import PdfResult
 from arshin_generator.readers import read_protocol
 from arshin_generator.source_files import UNAVAILABLE
-from arshin_generator.storage import Storage
+from arshin_generator.storage import Storage, encode
 from arshin_generator.ui.main import MainWindow
+from arshin_generator.ui.pdf import BatchResult
 from arshin_generator.ui.protocols import ProtocolPage
 from arshin_generator.ui.style import apply_theme
 from arshin_generator.verification import RegistrySession
-from arshin_generator.workspace import SESSION_SETTING
+from arshin_generator.workspace import SESSION_SETTING, Workspace, session_data
 from tests import test_ui
 from tests.test_public_registry import registry_http
 from tests.qt_environment import application
@@ -127,6 +128,62 @@ class WorkspaceTests(unittest.TestCase):
         self.app.processEvents()
         self.assertLessEqual(main.tabs.bar.width(), main.width() - 32)
         self.assertLessEqual(main.tabs.plus.geometry().right(), main.width() - 16)
+
+    def test_all_tabs_can_be_selected_when_narrow(self):
+        main = self.window()
+        for _ in range(15):
+            main.tabs.new_tab()
+        main.resize(680, 440)
+        main.show()
+        self.app.processEvents()
+        bar = main.tabs.bar
+        for index in range(bar.count()):
+            identifier = bar.tabData(index)
+            self.switch(main, main.tabs.workspaces[identifier])
+            self.assertEqual(main.workspace.id, identifier)
+            self.assertEqual(bar.currentIndex(), index)
+        self.assertLessEqual(bar.width(), main.width() - 32)
+
+    def test_pdf_results_are_independent_per_tab_and_cleaned_on_close(self):
+        main = self.window()
+        first = main.workspace
+        main.tabs.new_tab()
+        second = main.workspace
+        first_book = fixture(self.root / "first.xlsx", "Первая", "001B6")
+        second_book = fixture(self.root / "second.xlsx", "Вторая", "002B6")
+        main.pdf.batches[first.id] = BatchResult(self.root, [
+            PdfResult(first_book.path, "created"), PdfResult(first_book.path, "error", "сбой")])
+        main.pdf.batches[second.id] = BatchResult(self.root / "out", [PdfResult(second_book.path, "created")])
+
+        main.pdf.show_workspace(first.id)
+        self.assertFalse(main.pdf.footer.isHidden())
+        self.assertIn("Создано PDF: 1", main.pdf.status.text())
+        self.assertIn("Ошибок: 1", main.pdf.status.text())
+
+        main.pdf.show_workspace(second.id)
+        self.assertIn("Создано PDF: 1", main.pdf.status.text())
+        self.assertIn("Ошибок: 0", main.pdf.status.text())
+
+        with patch("arshin_generator.ui.workspace_tabs.message", return_value=True):
+            main.tabs.close_tab(main.tabs.index(second.id))
+        self.assertNotIn(second.id, main.pdf.batches)
+        self.assertIn(first.id, main.pdf.batches)
+        self.assertIn("Ошибок: 1", main.pdf.status.text())
+
+    def test_restored_protocol_keeps_declared_instrument_count_until_read(self):
+        saved = Workspace("Смена")
+        protocol = Protocol(self.root / "missing.xlsx", "", number="П-1", declared=5, restore_pending=True)
+        saved.protocols = [protocol]
+        saved.selected = protocol.path
+        saved.marks = {protocol.path}
+        self.storage.set_setting(SESSION_SETTING, encode(session_data([saved], saved.id)))
+        main = MainWindow(self.storage, Schema(), online=False, registry_session=RegistrySession(storage=self.storage))
+        self.addCleanup(main.close)
+        self.assertEqual(main.source_model.rows[0][1][3], 5)
+        self.assertEqual(main.summary.text(), "Протоколов 1  ·  Приборов 5  ·  Готово 0")
+        self.assertEqual(main.source_model.rows[0][1][4], RECHECK)
+        self.assertEqual(main.source_model.marked_paths, {protocol.path})
+        self.assertEqual(main.source.currentIndex().row(), 0)
 
     def test_same_file_has_independent_view_state_and_dialog_keeps_its_workspace(self):
         with registry_http() as server:

@@ -15,7 +15,8 @@ from lxml import etree
 from openpyxl import Workbook, load_workbook
 
 from arshin_generator.arshin import (
-    NS, PORTAL_BYTES, SCHEMA_HASH, TARGET_BYTES, Schema, export, format_packets, open_xml, signature, split_paths,
+    NS, PORTAL_BYTES, SCHEMA_HASH, TARGET_BYTES, RollbackError, Schema, export, format_packets, open_xml, signature,
+    split_paths,
 )
 from arshin_generator.confirmations import YEAR_SCOPE, get_confirmation, individual_key, legacy_key, protocol_key, with_guards
 from arshin_generator.dates import expiry_before_anniversary
@@ -996,6 +997,37 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(paths[1].read_bytes(), b"new external file")
         self.assertEqual(self.storage.history(), [])
         self.assertTrue(all(not path.exists() for path in split_paths(self.root, "Аршин", len(packets))))
+
+    def test_failed_rollback_keeps_backup_and_reports_original_location(self):
+        protocol = fixture(self.root / "one.xlsx", "ТЕСТ-ОТКАТ-СБОЙ", "034C6")
+        self.storage.save_equipment(equipment())
+        seed_lab(self.storage)
+        packets = format_packets(self.checked(protocol), self.schema)
+        path = self.root / "Выбранный файл.xml"
+        path.write_bytes(b"previous contents")
+
+        def corrupt_then_fail(*args, **kwargs):
+            path.write_bytes(b"modified by another process")
+            raise sqlite3.OperationalError("disk")
+
+        with patch.object(self.storage, "record_export", side_effect=corrupt_then_fail):
+            with self.assertRaises(RollbackError) as caught:
+                export(packets, self.schema, [path], self.storage, "Тест", overwrite=path.stat())
+        self.assertIn("Сохранённый оригинал", str(caught.exception))
+        self.assertEqual(path.read_bytes(), b"modified by another process")
+        backups = list(self.root.glob(".arshin-original-*.bak"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), b"previous contents")
+        self.assertEqual([entry for entry in self.root.glob(".arshin-*") if entry.is_dir()], [])
+
+    def test_successful_export_leaves_no_temporary_artifacts(self):
+        protocol = fixture(self.root / "one.xlsx", "ТЕСТ-УСПЕХ", "034C6")
+        self.storage.save_equipment(equipment())
+        seed_lab(self.storage)
+        path = self.root / "Аршин_Тест.xml"
+        export(format_packets(self.checked(protocol), self.schema), self.schema, [path], self.storage, "Тест")
+        self.assertTrue(path.is_file())
+        self.assertFalse(list(self.root.glob(".arshin-*")))
 
     def test_expiry_calendar_and_invalid_rtd_inputs(self):
         self.assertEqual(expiry_before_anniversary(date(2026, 11, 22), 4), date(2030, 11, 21))

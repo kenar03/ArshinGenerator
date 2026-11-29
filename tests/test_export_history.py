@@ -17,8 +17,8 @@ from time import perf_counter
 import unittest
 from unittest.mock import Mock, patch
 
-from PySide6.QtCore import QDate, QEventLoop, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QDate, QEventLoop, QTimer, Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QPushButton
 
@@ -30,6 +30,7 @@ from arshin_generator.registry import lookup_key
 from arshin_generator.storage import Storage
 from arshin_generator.ui.export_history import ExportDetailsPage, HistoryPage
 from arshin_generator.ui import export_history
+from arshin_generator.ui.common import export_time
 from arshin_generator.ui.dialogs import XmlPage
 from arshin_generator.ui.style import apply_theme
 from arshin_generator.validation import RULES
@@ -473,6 +474,89 @@ class HistoryPageTests(unittest.TestCase):
         self.assertEqual(dialog.model.rows, [])
         self.assertEqual(dialog.page_notice.text(),
                          "История пуста. После формирования XML здесь появятся записи о выгрузках.")
+
+    def test_history_columns_match_values_alignments_and_tooltips(self):
+        folder = self.root / "экспорт"
+        folder.mkdir()
+        self.seed_export("batch", serial="001B6", day="2026-01-15",
+                         created="2026-01-15T09:00:00+05:00", folder=folder)
+        dialog = self.dialog()
+        self.wait_history(dialog)
+        model = dialog.model
+        self.assertEqual(model.headers,
+                         ("Дата и время", "Протоколов", "Приборов", "XML", "Режим", "Папка сохранения"))
+        [(record, values)] = model.rows
+        self.assertEqual(values[0], export_time(record["created"]))
+        self.assertEqual(values[1], 1)
+        self.assertEqual(values[2], 1)
+        self.assertEqual(values[3], 1)
+        self.assertEqual(values[4], "Все протоколы")
+        self.assertEqual(values[5], str(folder))
+        centered = Qt.AlignmentFlag.AlignCenter
+        left = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        for column in range(5):
+            expected = centered | Qt.AlignmentFlag.AlignVCenter
+            self.assertEqual(model.index(0, column).data(Qt.ItemDataRole.TextAlignmentRole), expected)
+            self.assertEqual(model.headerData(column, Qt.Orientation.Horizontal,
+                                              Qt.ItemDataRole.TextAlignmentRole), expected)
+        self.assertEqual(model.index(0, 5).data(Qt.ItemDataRole.TextAlignmentRole), left)
+        self.assertEqual(model.headerData(5, Qt.Orientation.Horizontal, Qt.ItemDataRole.TextAlignmentRole), left)
+        self.assertEqual(model.index(0, 5).data(Qt.ItemDataRole.ToolTipRole), str(folder))
+
+    def test_history_details_open_by_double_click_and_enter(self):
+        self.seed_export("batch", serial="001B6", day="2026-01-15",
+                         created="2026-01-15T09:00:00+05:00")
+        dialog = self.dialog()
+        self.wait_history(dialog)
+        opened = []
+        dialog.open_page.connect(opened.append)
+
+        dialog.table.doubleClicked.emit(dialog.model.index(0, 0))
+        self.assertEqual(len(opened), 1)
+        self.assertIsInstance(opened[0], ExportDetailsPage)
+        opened[0].close()
+        opened.clear()
+
+        dialog.show()
+        self.app.processEvents()
+        shortcut = next(shortcut for shortcut in dialog.table.findChildren(QShortcut)
+                        if shortcut.key() == QKeySequence(Qt.Key.Key_Return))
+        shortcut.activated.emit()
+        self.assertEqual(len(opened), 1)
+        self.assertIsInstance(opened[0], ExportDetailsPage)
+        opened[0].close()
+
+    def test_new_exports_appear_during_pagination_without_duplicates(self):
+        for batch, serial, day in (("a", "001B6", 3), ("b", "002B6", 2), ("c", "003B6", 1)):
+            self.seed_export(batch, serial=serial, day=f"2026-01-0{day}",
+                             created=f"2026-01-0{day}T09:00:00+05:00")
+        with patch.object(export_history, "PAGE_SIZE", 2):
+            dialog = self.dialog()
+            self.wait_history(dialog)
+            self.assertEqual([row[0]["id"] for row in dialog.model.rows], ["a", "b"])
+            self.assertTrue(dialog.has_more)
+
+            self.seed_export("d", serial="004B6", day="2026-01-04",
+                             created="2026-01-04T09:00:00+05:00")
+            dialog.refresh()
+            self.wait_history(dialog)
+            self.assertEqual([row[0]["id"] for row in dialog.model.rows], ["d", "a", "b"])
+            self.assertEqual(len(dialog.model.rows), 3)
+            self.assertTrue(dialog.has_more)
+
+            dialog.table.setFixedHeight(65)
+            self.parent.show()
+            dialog.show()
+            self.app.processEvents()
+            bar = dialog.table.verticalScrollBar()
+            bar.setValue(bar.maximum())
+            position = bar.value()
+            self.wait_history(dialog)
+            self.assertEqual([row[0]["id"] for row in dialog.model.rows], ["d", "a", "b", "c"])
+            self.assertFalse(dialog.has_more)
+            current = dialog.model.rows[dialog.table.currentIndex().row()][0]
+            self.assertEqual(current["id"], "a")
+            self.assertEqual(bar.value(), position)
 
     def test_details_show_included_excluded_and_instrument_snapshot(self):
         folder = self.root / "экспорт"
