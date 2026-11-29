@@ -7,16 +7,16 @@ from io import BytesIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Barrier, Event, Thread
 import unittest
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import ProxyHandler, build_opener
 
 from arshin_generator.arshin import NS, Schema, format_packets
 from arshin_generator.domain import Equipment
-from arshin_generator.public_registry import REGISTRY_TTL, PublicClient, PublicDataError, official_type_title
+from arshin_generator.public_registry import REGISTRY_TTL, PublicClient, PublicDataError, RegistryCycle, official_type_title
 from arshin_generator.registry import lookup_equipment, lookup_key, resolve, resolve_many
 from arshin_generator.storage import Storage
 from arshin_generator.validation import check
@@ -243,19 +243,177 @@ class RegistryLookupTests(unittest.TestCase):
                          type_number="10000-10")
         key = lookup_key(item, DAY.isoformat())
         requests, numbers = {key: (item, DAY)}, {item.type_number}
-        with registry_http() as server:
+        with TemporaryDirectory() as directory, registry_http() as server:
             server.failure = 429
-            session = RegistrySession(opener=server.opener)
+            ticks = [10000]
+            storage = Storage(Path(directory) / "registry.sqlite3")
+            session = RegistrySession(opener=server.opener, storage=storage, wall_clock=lambda: ticks[0])
             session.remember(*session.check(*session.pending(requests, numbers)))
             self.assertEqual(session.snapshot(requests, numbers)[0][key].state, "unavailable")
             self.assertEqual(session.pending(requests, numbers), ({}, set()))
             self.assertEqual(sum(server.calls.values()), 2)
             server.failure = 0
+            session = RegistrySession(opener=server.opener, storage=storage, wall_clock=lambda: ticks[0])
+            self.assertFalse(session.pause_reason)
+            blocked, _ = session.check(requests, set(), force=True)
+            self.assertEqual(blocked[key].state, "paused")
+            self.assertEqual(sum(server.calls.values()), 2)
+            session.remember(blocked, {})
+            ticks[0] += 3600
             retry = session.pending(requests, numbers, (requests, numbers))
             self.assertEqual(retry, (requests, set()))
             session.remember(*session.check(*retry))
             self.assertEqual(session.snapshot(requests, numbers)[0][key].state, "found")
-            self.assertEqual(sum(server.calls.values()), 3)
+            self.assertEqual(sum(server.calls.values()), 4)
+
+    def test_outage_request_count_with_and_without_pause(self):
+        numbers = {f"{i:05d}-10" for i in range(50)}
+        counts = []
+        for limit in (3, 1000):
+            with patch("arshin_generator.public_registry.AVAILABILITY_FAILURE_LIMIT", limit), \
+                    patch("arshin_generator.public_registry.sleep"), \
+                    patch.object(PublicClient, "_request", side_effect=URLError("DNS unavailable")) as transport:
+                session = RegistrySession()
+                _, types = session.check({}, numbers)
+                counts.append(transport.call_count)
+                self.assertEqual(set(types), numbers)
+                self.assertTrue(all(result.retryable and not result.title for result in types.values()))
+                self.assertEqual(session.pause_reason, "connection" if limit == 3 else "")
+                if limit == 3:
+                    self.assertGreaterEqual(sum(result.paused for result in types.values()), 46)
+        self.assertGreaterEqual(counts[0], 9)
+        self.assertLessEqual(counts[0], 12)
+        self.assertEqual(counts[1], 150)
+        print(f"HTTP attempts for 50 unavailable types: with pause {counts[0]}, without pause {counts[1]}")
+
+    def test_shared_failed_mit_counts_once_and_cancel_blocks_retries(self):
+        item = Equipment("СИ", "Excel", "10000-10", "001", "СИ", category="mis", type_number="10000-10")
+        items = [replace(item, serial=str(i)) for i in range(20)]
+        requested = {lookup_key(e, DAY.isoformat()): (e, DAY) for e in items}
+        with patch("arshin_generator.public_registry.sleep"), \
+                patch.object(PublicClient, "_request", side_effect=URLError("DNS unavailable")) as transport:
+            session = RegistrySession()
+            lookups, types = session.check(requested, {item.type_number})
+            self.assertEqual(transport.call_count, 3)
+            self.assertFalse(session.pause_reason)
+            self.assertTrue(all(result.state == "unavailable" for result in lookups.values()))
+            self.assertTrue(types[item.type_number].retryable)
+
+        cancelled = []
+
+        def fail_and_cancel(*args, **kwargs):
+            cancelled.append(True)
+            raise URLError("DNS unavailable")
+
+        with patch("arshin_generator.public_registry.sleep"), \
+                patch.object(PublicClient, "_request", side_effect=fail_and_cancel) as transport:
+            _, types = RegistrySession().check({}, {item.type_number}, lambda: bool(cancelled))
+            self.assertEqual(transport.call_count, 1)
+            self.assertTrue(types[item.type_number].retryable)
+            self.assertFalse(types[item.type_number].paused)
+
+    def test_two_workers_keep_in_flight_success_after_pause(self):
+        active = Barrier(2, timeout=3)
+        paused = Event()
+        keys = Counter()
+        original_pause = RegistryCycle._pause
+
+        def notify_pause(cycle, reason):
+            original_pause(cycle, reason)
+            paused.set()
+
+        def transport(url, timeout):
+            number = parse_qs(urlsplit(url).query)["number"][0]
+            keys[number] += 1
+            if number == "00000-10":
+                active.wait()
+                self.assertTrue(paused.wait(3))
+                title = {"number": number, "mit_uuid": number, "title": "Тип проверен"}
+                return json.dumps({"result": {"items": [title], "count": 1, "start": 0}}).encode()
+            if number == "00001-10" and keys[number] == 1:
+                active.wait()
+            raise HTTPError(url, 503, "unavailable", {}, None)
+
+        with TemporaryDirectory() as directory, patch.object(RegistryCycle, "_pause", notify_pause), \
+                patch("arshin_generator.public_registry.sleep"), patch.object(PublicClient, "_request", side_effect=transport):
+            storage = Storage(Path(directory) / "registry.sqlite3")
+            session = RegistrySession(storage=storage)
+            numbers = {f"{i:05d}-10" for i in range(10)}
+            equipment, types = session.check({}, numbers)
+            self.assertEqual(session.pause_reason, "server")
+            self.assertEqual(set(keys), {"00000-10", "00001-10", "00002-10", "00003-10"})
+            self.assertEqual(sorted(keys.values()), [1, 3, 3, 3])
+            self.assertEqual(session.remember(equipment, types), (1, 9))
+            self.assertTrue(all(types[f"{i:05d}-10"].paused for i in range(4, 10)))
+            restored = RegistrySession(storage=storage)
+            self.assertFalse(restored.pause_reason)
+            self.assertEqual(set(restored.snapshot({}, numbers)[1]), {"00000-10"})
+
+    def test_http_success_resets_failures_and_record_errors_do_not_open_gate(self):
+        cycle = RegistryCycle(lambda: False)
+        client = PublicClient(cycle=cycle)
+
+        def denied():
+            return HTTPError("https://example.invalid", 401, "denied", {}, None)
+
+        with patch.object(client, "_request", side_effect=[denied(), denied(), b'{"result": {}}',
+                                                           denied(), denied(), denied()]) as transport:
+            for expected in (1, 2, 0, 1, 2, 3):
+                if not expected:
+                    self.assertEqual(client.get("mit"), {})
+                else:
+                    with self.assertRaises(PublicDataError):
+                        client.get("mit")
+                self.assertEqual(cycle.failures, expected)
+            with self.assertRaises(PublicDataError) as caught:
+                client.get("mit")
+            self.assertEqual(caught.exception.kind, "paused")
+            self.assertEqual(transport.call_count, 6)
+
+        with registry_http() as server:
+            item = Equipment("СИ", "Excel", "10000-10", "001", "СИ", category="mis", type_number="10000-10")
+            server.valid_until = "2026-01-01"
+            items = [replace(item, serial=serial) for serial in ("001", "002", "003")]
+            requests = {lookup_key(e, DAY.isoformat()): (e, DAY) for e in items}
+            official_response = server.response
+
+            def response(resource, filters):
+                if (resource == "mit" and filters["number"] != item.type_number or
+                        resource == "vri" and filters["mi_number"] == "002"):
+                    return 200, {"items": [], "count": 0, "start": 0}
+                status, content = official_response(resource, filters)
+                if resource == "vri" and filters["mi_number"] == "003":
+                    content["items"][0].update(applicability=False, valid_date="2027-01-01")
+                return status, content
+
+            server.response = response
+            session = RegistrySession(opener=server.opener)
+            lookups, types = session.check(requests, {f"{i:05d}-10" for i in range(10)})
+            self.assertEqual(sum(server.calls.values()), 14)
+            self.assertFalse(session.pause_reason)
+            self.assertTrue(all(not result.retryable and not result.title for result in types.values()))
+            self.assertEqual([result.state for result in lookups.values()], ["expired", "missing", "conflict"])
+
+    def test_short_retry_after_is_honored_before_retry(self):
+        ticks = [10000.0]
+        cycle = RegistryCycle(lambda: False, wall_clock=lambda: ticks[0])
+        client = PublicClient(cycle=cycle)
+        throttled = HTTPError("https://example.invalid", 429, "rate", {"Retry-After": "2"}, None)
+
+        def transport(*args, **kwargs):
+            if ticks[0] == 10000:
+                raise throttled
+            self.assertGreaterEqual(ticks[0], 10002)
+            return b'{"result": {}}'
+
+        def advance(delay):
+            ticks[0] += delay
+
+        with patch("arshin_generator.public_registry.sleep", side_effect=advance), \
+                patch.object(client, "_request", side_effect=transport) as network:
+            self.assertEqual(client.get("mit"), {})
+            self.assertEqual(network.call_count, 2)
+            self.assertFalse(cycle.pause_reason)
 
     def test_mieta_http_choices_share_exact_mit(self):
         item = etalon()

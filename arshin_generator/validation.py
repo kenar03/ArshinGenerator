@@ -98,7 +98,8 @@ def assess_registry(protocol, registry, lookups, *, require_public=True, types=N
             if online is None:
                 assessment.equipment_states[item] = "Не проверено"
             else:
-                assessment.equipment_states[item] = "Не удалось проверить"
+                assessment.equipment_states[item] = ("Проверка отложена" if online.state == "paused" else
+                                                      "Не удалось проверить")
                 assessment.retryable = True
                 unavailable[online.message] += 1
             continue

@@ -984,8 +984,8 @@ class InterfaceTests(unittest.TestCase):
         for failure, attempts, http_requests in (("connection", 3, 0), ("rate", 1, 1)):
             with self.subTest(failure=failure), TemporaryDirectory() as directory, registry_http() as server:
                 path = Path(directory)
-                ticks = [0]
-                session = RegistrySession(clock=lambda: ticks[0], opener=server.opener)
+                ticks, wall = [0], [10000]
+                session = RegistrySession(clock=lambda: ticks[0], wall_clock=lambda: wall[0], opener=server.opener)
                 main = self.window(path, online=True, registry_session=session)
                 seed_lab(main.storage)
                 protocol = fixture(path / "input.xlsx", "ТЕСТ-СБОЙ", "001B6", sticker="")
@@ -1011,11 +1011,13 @@ class InterfaceTests(unittest.TestCase):
                     self.assertFalse(output.exists())
                     self.assertFalse(main.can_export)
                     self.assertTrue(main.export_btn.isEnabled())
-                    self.assertIn("Не удалось завершить проверку", main.notice.text())
+                    self.assertIn("ограничил частоту запросов" if failure == "rate" else
+                                  "Не удалось завершить проверку", main.notice.text())
                     self.assertEqual(sum("/vri?" in call.args[0].full_url for call in requests.call_args_list), attempts)
                     self.assertEqual(sum((server.calls - before).values()), 2 + http_requests)
                     self.assertEqual(delay.call_count, 2 if failure == "connection" else 0)
                     before = server.calls.copy()
+                    wall[0] += 3600
                     server.failure = 0
                     requests.side_effect = server.opener
                     main.export_btn.click()
@@ -1023,6 +1025,58 @@ class InterfaceTests(unittest.TestCase):
                     chooser.assert_called_once()
                     self.assertTrue(output.exists())
                     self.assertEqual(sum((server.calls - before).values()), 1)
+
+    def test_batch_pause_keeps_ready_protocol_and_allows_manual_recovery_and_force(self):
+        with TemporaryDirectory() as directory, registry_http() as server, \
+                patch("arshin_generator.public_registry.sleep"):
+            path = Path(directory)
+            storage = Storage(path / "ui.sqlite3")
+            session = RegistrySession(storage=storage, opener=server.opener)
+            main = self.window(path, online=True, registry_session=session)
+            cached = fixture(path / "cached.xlsx", "Проверенный", "001B6", sticker="")
+            files = [fixture(path / f"sample{i}.xlsx", f"Протокол {i}", f"{i:03d}B6", sticker="",
+                             owner="" if i == 8 else "Владелец", equipment_serial=f"{i:03d}").path
+                     for i in range(2, 9)]
+            main.import_paths([cached.path])
+            self.wait_for_import(main)
+            self.assertTrue(main.can_export)
+            initial = server.calls.copy()
+            server.failure = 503
+            main.import_paths(files)
+            self.wait_for_import(main)
+            self.assertEqual(session.pause_reason, "server")
+            self.assertIn("Сетевая проверка приостановлена", main.notice.text())
+            self.assertTrue(main.pdf.action.isEnabled())
+            self.assertFalse(main.can_export)
+            self.assertEqual(main.source_model.rows[0][1][-1], "Готов")
+            self.assertEqual(main.summary.text(), "Протоколов 8  ·  Приборов 8  ·  Готово 1")
+            self.assertFalse(any("mi_number=001" in url for url in server.calls - initial))
+            dialog = ProtocolDialog(main, main.protocols[-1])
+            texts = "\n".join(label.text() for label in dialog.scroll.widget().findChildren(QLabel))
+            self.assertIn("Укажите фактического владельца", texts)
+            self.assertIn("пропущена из-за приостановки", texts)
+            self.assertEqual(dialog.equipment_models["mis"].rows[0][1][-1], "Проверка отложена")
+            dialog.close()
+
+            fixture(files[-1], "Протокол 8", "008B6", sticker="", equipment_serial="008")
+            server.failure = 0
+            initial = server.calls.copy()
+            main.recheck_btn.click()
+            self.wait_for_import(main)
+            self.assertFalse(session.pause_reason)
+            self.assertTrue(main.can_export)
+            self.assertEqual(sum((server.calls - initial).values()), 7)
+            persisted = [tuple(row) for row in storage.registry_cache(0, session.wall_clock())]
+            self.assertEqual(len(persisted), 9)
+
+            server.failure = 503
+            self.assertTrue(main.force_registry_refresh())
+            self.wait_for_import(main)
+            self.assertIn("Сетевая проверка приостановлена", main.notice.text())
+            self.assertFalse(main.can_export)
+            after = [tuple(row) for row in storage.registry_cache(0, session.wall_clock())]
+            self.assertEqual([row for row in after if row[0] == "equipment"],
+                             [row for row in persisted if row[0] == "equipment"])
 
     def test_single_missing_excel_fields_keep_blocking_export_with_confirmed_registry_results(self):
         with TemporaryDirectory() as directory, registry_http() as server:

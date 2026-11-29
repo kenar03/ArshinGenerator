@@ -79,12 +79,16 @@ class RegistryCheckThread(QThread):
             if entries:
                 verified[key] = entries
         counts = self.session.remember(lookups, types, confirmed=verified.keys())
+        pending = sum(result.retryable for result in (*lookups.values(), *types.values()))
+        skipped = sum(result.state == "paused" for result in lookups.values()) + sum(r.paused for r in types.values())
+        logging.info("Цикл ФИФ ОЕИ завершён: подтверждено=%d, замечаний и сбоев=%d, не проверено=%d, пропущено=%d",
+                     *counts, pending, skipped)
         try:
             self.storage.save_registry_checks(entry for key, entries in verified.items()
                                               if lookups[key].state == "found" for entry in entries)
         except sqlite3.Error:
             logging.exception("Не удалось записать историю сверки с реестром")
-        self.assessed.emit(counts)
+        self.assessed.emit((counts, self.session.pause_reason, pending))
 
 
 class MainWindow(QMainWindow):
@@ -102,7 +106,7 @@ class MainWindow(QMainWindow):
         self.thread = None
         self.lookup_thread = None
         self.after_registry_check = None
-        self.force_counts = None
+        self.registry_report = None
         self.reload_notice_pending = False
         self.lookups = {}
         self.type_lookups = {}
@@ -371,25 +375,41 @@ class MainWindow(QMainWindow):
         return True
 
     def accept_registry_checks(self, result):
-        if self.lookup_thread.force:
-            self.force_counts = result
+        self.registry_report = result
 
     def report_registry_refresh(self, text):
         self.set_notice(text)
         self.registry_refreshed.emit(text)
 
     def registry_checks_finished(self):
+        force = self.lookup_thread.force
         self.lookup_thread.deleteLater()
         self.lookup_thread = None
         after_check, self.after_registry_check = self.after_registry_check, None
         self.recheck()
         self.finish_reload()
-        if self.force_counts is not None:
-            updated, failed = self.force_counts
-            self.force_counts = None
-            counts = f"Обновлено: {updated} · Не удалось проверить: {failed}."
-            self.report_registry_refresh(counts if updated else f"Данные ФИФ ОЕИ не обновлены. {counts}")
-        if after_check:
+        paused = ""
+        if self.registry_report is not None:
+            (updated, failed), paused, pending = self.registry_report
+            self.registry_report = None
+            if paused:
+                reason = {"rate_limit": "ФИФ ОЕИ ограничил частоту запросов.",
+                          "server": "ФИФ ОЕИ возвращает серверные ошибки.",
+                          "access": "Не удалось получить доступ к ФИФ ОЕИ."}.get(
+                              paused, "Не удалось установить связь с ФИФ ОЕИ.")
+                retry = "Для продолжения нажмите «Перепроверить»."
+                if paused == "rate_limit":
+                    seconds = ceil(self.registry.retry_until - self.registry.wall_clock())
+                    if seconds > 0:
+                        wait = f"{seconds} с" if seconds < 60 else f"{ceil(seconds / 60)} мин"
+                        retry = f"Примерно через {wait} нажмите «Перепроверить»."
+                notice = (f"{reason} Сетевая проверка приостановлена. Полученные результаты сохранены. "
+                          f"Подтверждено за цикл: {updated} · Не проверено: {pending}. {retry}")
+                (self.report_registry_refresh if force else self.set_notice)(notice)
+            elif force:
+                counts = f"Обновлено: {updated} · Не удалось проверить: {failed}."
+                self.report_registry_refresh(counts if updated else f"Данные ФИФ ОЕИ не обновлены. {counts}")
+        if after_check and (not paused or self.can_export):
             self.continue_export(after_check)
 
     def finish_reload(self):

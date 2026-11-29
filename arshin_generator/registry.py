@@ -31,7 +31,7 @@ class EquipmentLookup:
 
     @property
     def retryable(self):
-        return self.state in {"unavailable", "response"}
+        return self.state in {"unavailable", "response", "paused"}
 
 
 def iso_date(value) -> date | None:
@@ -303,7 +303,15 @@ def lookup_equipment(item: Equipment, when: date, client: PublicClient | None = 
     try:
         candidates = (_standards if item.category == "mieta" else _ordinary)(item, when, client)
     except PublicDataError as exc:
+        if exc.kind == "paused":
+            return EquipmentLookup("paused", str(exc))
+        if exc.kind == "cancelled":
+            return EquipmentLookup("unavailable", "Проверка средства поверки остановлена")
+        if exc.kind == "budget":
+            return EquipmentLookup("unavailable", str(exc))
         if exc.kind == "connection":
+            if exc.reason == "rate_limit":
+                return EquipmentLookup("unavailable", str(exc))
             return EquipmentLookup("unavailable", "Не удалось подключиться к реестру. Повторите проверку")
         return EquipmentLookup("response", "Ответ реестра не удалось проверить. Повторите проверку")
     if not candidates:

@@ -2,12 +2,15 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
 import logging
+from math import isfinite
 import sqlite3
 from time import monotonic, time
 
 from .domain import RegistryEntry
-from .public_registry import REGISTRY_TTL, PublicClient, PublicDataError, SharedResponses, exact_type
+from .public_registry import REGISTRY_TTL, PublicClient, PublicDataError, RegistryCycle, SharedResponses, exact_type
 from .registry import EquipmentCandidate, EquipmentLookup, lookup_equipment
+
+RETRY_UNTIL_SETTING = "arshin_retry_until"
 
 
 @dataclass(frozen=True)
@@ -15,6 +18,7 @@ class TypeLookup:
     title: str = ""
     issue: str = ""
     retryable: bool = False
+    paused: bool = False
 
 
 class RegistrySession:
@@ -29,8 +33,25 @@ class RegistrySession:
         self.mit = SharedResponses(ttl, clock)
         self.types = {}
         self.equipment = {}
+        self.pause_reason = ""
+        self.retry_until = 0
+        self.recovering = False
         if self.storage is not None:
             self.restore()
+            try:
+                until = float(self.storage.setting(RETRY_UNTIL_SETTING) or 0)
+                if isfinite(until):
+                    self.retry_until = until
+            except (sqlite3.Error, ValueError):
+                logging.warning("Не удалось прочитать срок ограничения запросов ФИФ ОЕИ", exc_info=True)
+
+    def remember_limit(self, until):
+        self.retry_until = until
+        if self.storage is not None:
+            try:
+                self.storage.set_setting(RETRY_UNTIL_SETTING, str(until))
+            except sqlite3.Error:
+                logging.exception("Не удалось сохранить срок ограничения запросов ФИФ ОЕИ")
 
     def restore(self):
         now = self.wall_clock()
@@ -119,6 +140,10 @@ class RegistrySession:
         return len(verified), len(equipment) + len(types) - len(verified)
 
     def check(self, requests, numbers, cancelled=lambda: False, *, force=False):
+        logging.info("Начат цикл ФИФ ОЕИ: типов=%d, средств=%d, принудительно=%s, после сбоя=%s",
+                     len(numbers), len(requests), force, self.recovering)
+        cycle = RegistryCycle(cancelled, retry_until=self.retry_until, wall_clock=self.wall_clock,
+                              remember_limit=self.remember_limit, recovering=self.recovering)
         if force:
             self.mit = SharedResponses(self.ttl, self.clock)
         else:
@@ -127,7 +152,7 @@ class RegistrySession:
         wave = SharedResponses(self.ttl, self.clock, cache_errors=True)
 
         def client(budget):
-            return PublicClient(self.opener, budget, type_cache=self.mit, response_cache=wave)
+            return PublicClient(self.opener, budget, type_cache=self.mit, response_cache=wave, cycle=cycle)
 
         def find_type(number):
             if not cancelled():
@@ -139,7 +164,15 @@ class RegistrySession:
                     if isinstance(title, str) and title.strip():
                         return TypeLookup(title=title.strip())
                 except PublicDataError as exc:
+                    if exc.kind == "paused":
+                        return TypeLookup(issue=f"Тип СИ «{number}». {exc}", retryable=True, paused=True)
+                    if exc.kind == "cancelled":
+                        return TypeLookup(issue="Проверка типа СИ остановлена.", retryable=True)
+                    if exc.kind == "budget":
+                        return TypeLookup(issue=f"Тип СИ «{number}». {exc}", retryable=True)
                     if exc.kind == "connection":
+                        if exc.reason == "rate_limit":
+                            return TypeLookup(issue=f"Тип СИ «{number}». {exc}", retryable=True)
                         return TypeLookup(issue=f"Не удалось проверить тип СИ «{number}». Нет связи с ФИФ ОЕИ.",
                                           retryable=True)
                 return TypeLookup(issue=f"Не удалось подтвердить тип СИ «{number}» по ответу ФИФ ОЕИ.",
@@ -152,10 +185,11 @@ class RegistrySession:
             try:
                 item, day = request
                 result = lookup_equipment(item, day, client(100))
-                logging.info("Сверка оборудования: %s, Excel %s, номер=%s, дата=%s, состояние=%s, причина=%s, карточки=%s",
-                             item.category, item.source, item.registration or item.type_number, day, result.state,
-                             result.message or "проверено",
-                             [(c.entry.public_id, c.entry.valid_until, c.status) for c in result.candidates])
+                if result.state != "paused":
+                    logging.info("Сверка оборудования: %s, Excel %s, номер=%s, дата=%s, состояние=%s, причина=%s, карточки=%s",
+                                 item.category, item.source, item.registration or item.type_number, day, result.state,
+                                 result.message or "проверено",
+                                 [(c.entry.public_id, c.entry.valid_until, c.status) for c in result.candidates])
                 return result
             except Exception:
                 logging.exception("Ошибка проверки публичной карточки")
@@ -165,7 +199,10 @@ class RegistrySession:
             types = {number: workers.submit(find_type, number) for number in sorted(numbers)}
             equipment = dict(zip(requests, workers.map(find_equipment, requests.values())))
             checked_types = {number: future.result() for number, future in types.items()}
-            for number, result in checked_types.items():
+        for number, result in checked_types.items():
+            if not result.paused:
                 logging.info("Сверка типа: номер=%s, результат=%s, повтор=%s",
                              number, result.title or result.issue, result.retryable)
-            return equipment, checked_types
+        self.pause_reason = cycle.pause_reason
+        self.recovering = bool(cycle.pause_reason or cycle.failures or cycle.recovering)
+        return equipment, checked_types

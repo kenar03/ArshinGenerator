@@ -1,7 +1,7 @@
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections import OrderedDict
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 import json
@@ -9,7 +9,7 @@ import logging
 import re
 import sys
 from threading import Lock
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from urllib.parse import quote, urlencode
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -23,14 +23,83 @@ TYPE_NUMBER = re.compile(r"[0-9]{2,9}-[0-9]{2,4}")
 PAGE_SIZE = 50
 MAX_RECORDS = 250
 REGISTRY_TTL = 24 * 60 * 60
+AVAILABILITY_FAILURE_LIMIT = 3
+MAX_RETRY_WAIT = 15
+RETRY_WAIT_SLICE = 0.25
+PAUSED_CHECK = "Проверка пропущена из-за приостановки запросов к ФИФ ОЕИ."
 
 
 class PublicDataError(ValueError):
     """The API was unreachable or the response cannot support an exact decision."""
 
-    def __init__(self, message, *, kind="response"):
+    def __init__(self, message, *, kind="response", reason="connection"):
         super().__init__(message)
         self.kind = kind
+        self.reason = reason
+
+
+class RegistryCycle:
+    """One batch's shared request gate and counter, updated by HTTP request owners only."""
+
+    def __init__(self, cancelled, *, retry_until=0, wall_clock=time, remember_limit=lambda _: None, recovering=False):
+        self.cancelled = cancelled
+        self.retry_until = retry_until
+        self.wall_clock = wall_clock
+        self.remember_limit = remember_limit
+        self.recovering = recovering
+        self.failures = 0
+        self.pause_reason = ""
+        self.lock = Lock()
+
+    def _pause(self, reason):
+        if not self.pause_reason:
+            self.pause_reason = reason
+            logging.warning("Приостановлены запросы ФИФ ОЕИ: причина=%s, последовательных ошибок=%d",
+                            reason, self.failures)
+
+    def before_attempt(self, deadline):
+        while True:
+            with self.lock:
+                if self.cancelled():
+                    raise PublicDataError("Проверка ФИФ ОЕИ остановлена.", kind="cancelled")
+                wait = self.retry_until - self.wall_clock()
+                if wait > MAX_RETRY_WAIT:
+                    self._pause("rate_limit")
+                if self.pause_reason:
+                    raise PublicDataError(PAUSED_CHECK, kind="paused")
+                if wait <= 0:
+                    return  # Authorize this in-flight attempt without locking over network I/O.
+                if wait >= deadline - monotonic():
+                    raise PublicDataError("Истекло время проверки публичного реестра.", kind="budget")
+            sleep(min(wait, RETRY_WAIT_SLICE))
+
+    def rate_limited(self, delay):
+        with self.lock:
+            until = self.wall_clock() + delay
+            if until > self.retry_until:
+                self.retry_until = until
+                self.remember_limit(until)
+            if delay > MAX_RETRY_WAIT:
+                self._pause("rate_limit")
+            return bool(self.pause_reason)
+
+    def reached(self):
+        with self.lock:
+            if self.pause_reason:
+                return
+            if self.recovering or self.failures:
+                logging.info("Восстановлено взаимодействие с ФИФ ОЕИ")
+            self.failures = 0
+            self.recovering = False
+
+    def failed(self, error):
+        with self.lock:
+            if self.pause_reason:
+                return
+            self.failures += 1
+            logging.info("Ошибка доступности ФИФ ОЕИ %d/%d: %s", self.failures, AVAILABILITY_FAILURE_LIMIT, error)
+            if self.failures >= AVAILABILITY_FAILURE_LIMIT:
+                self._pause(error.reason)
 
 
 class SharedResponses:
@@ -73,14 +142,16 @@ class SharedResponses:
         return future.result()
 
 
-def _retry_delay(header, attempt):
-    if header.isdecimal() and len(header) < 9:
-        return int(header)
+def _retry_delay(header, attempt, wall_clock=time):
+    header = header.strip()
+    if re.fullmatch(r"[0-9]+", header):
+        digits = header.lstrip("0") or "0"
+        return int(digits) if len(digits) <= 12 else 10 ** 12
     if header:
         try:
             until = parsedate_to_datetime(header)
             if until.tzinfo is not None:
-                return max(0, (until - datetime.now(timezone.utc)).total_seconds())
+                return max(0, until.timestamp() - wall_clock())
         except (ValueError, TypeError, OverflowError):
             pass
     return 2 ** attempt
@@ -97,12 +168,13 @@ def public_date(value) -> str:
 
 
 class PublicClient:
-    def __init__(self, opener=None, budget=100, *, type_cache=None, response_cache=None):
+    def __init__(self, opener=None, budget=100, *, type_cache=None, response_cache=None, cycle=None):
         self.opener = opener or urlopen
         self.native = opener is None and sys.platform == "win32"
         self.deadline = monotonic() + budget
         self.type_cache = type_cache
         self.response_cache = response_cache
+        self.cycle = cycle
 
     def _request(self, url, timeout):
         agent = "ArshinGenerator/1.2"
@@ -122,17 +194,30 @@ class PublicClient:
         return self._get(resource, filters)
 
     def _get(self, resource, filters=None):
+        try:
+            return self._fetch(resource, filters)
+        except PublicDataError as exc:
+            if self.cycle is not None and exc.kind == "connection":
+                self.cycle.failed(exc)
+            raise
+
+    def _fetch(self, resource, filters):
         url = API + resource
         if filters:
             url += "?" + urlencode(filters)
         transport = "WinHTTP" if self.native else "urllib"
         for attempt in range(3):
+            if self.cycle is not None:
+                self.cycle.before_attempt(self.deadline)
             remaining = self.deadline - monotonic()
             if remaining <= 0:
-                raise PublicDataError("Истекло время проверки публичного реестра.", kind="connection")
+                raise PublicDataError("Истекло время проверки публичного реестра.",
+                                      kind="connection" if attempt else "budget")
             started = monotonic()
             try:
                 raw = self._request(url, timeout=min(20, remaining))
+                if self.cycle is not None:
+                    self.cycle.reached()
                 if len(raw) > MAX_RESPONSE:
                     raise ValueError("Ответ превышает допустимый размер")
                 result = json.loads(raw)["result"]
@@ -142,13 +227,27 @@ class PublicClient:
                 return result
             except HTTPError as exc:
                 logging.warning("ФИФ ОЕИ %s GET %s HTTPError %s %.2f с", transport, url, exc.code, monotonic() - started)
-                if attempt == 2 or not (exc.code == 429 or 500 <= exc.code <= 599):
-                    kind = "connection" if exc.code in {401, 403, 407, 429} or 500 <= exc.code <= 599 else "response"
-                    raise PublicDataError(f"Государственный реестр вернул HTTP {exc.code}.", kind=kind) from exc
                 retry_after = str(exc.headers.get("Retry-After", "")) if exc.headers else ""
+                exc.close()
+                server_error = 500 <= exc.code <= 599
+                if exc.code == 429 and self.cycle is not None:
+                    delay = max(1, _retry_delay(retry_after, attempt, self.cycle.wall_clock))
+                    paused = self.cycle.rate_limited(delay)
+                    if attempt < 2 and not paused and delay < self.deadline - monotonic():
+                        continue  # The shared gate waits before the next attempt.
+                    raise PublicDataError("ФИФ ОЕИ ограничил частоту запросов.", kind="connection",
+                                          reason="rate_limit") from exc
+                if attempt == 2 or not (exc.code == 429 or server_error):
+                    reason = ("rate_limit" if exc.code == 429 else "server" if server_error else
+                              "access" if exc.code in {401, 403, 407} else "")
+                    if not reason and self.cycle is not None:
+                        self.cycle.reached()
+                    raise PublicDataError(f"Государственный реестр вернул HTTP {exc.code}.",
+                                          kind="connection" if reason else "response", reason=reason) from exc
                 delay = max(1, _retry_delay(retry_after, attempt))
-                if delay > min(15, self.deadline - monotonic()):
-                    raise PublicDataError("Государственный реестр просит повторить запрос позже.", kind="connection") from exc
+                if delay > min(MAX_RETRY_WAIT, self.deadline - monotonic()):
+                    raise PublicDataError("Государственный реестр просит повторить запрос позже.", kind="connection",
+                                          reason="rate_limit" if exc.code == 429 else "server") from exc
                 sleep(delay)
             except (URLError, OSError, HTTPException) as exc:
                 reason = getattr(exc, "reason", exc)
