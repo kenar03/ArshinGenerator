@@ -112,6 +112,9 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(main.tab_line.geometry().top(), bar.geometry().bottom() + 1)
         self.assertEqual(main.tab_line.width(), main.protocol_page.width())
         self.assertIn(main.add_btn.y() - main.tab_line.y() - 1, range(6, 9))
+        tab = bar.tabRect(0).translated(bar.pos())
+        self.assertEqual(main.tabs.plus.geometry().top(), tab.top())
+        self.assertEqual(main.tabs.plus.geometry().bottom(), tab.bottom())
         # Несколько вкладок не растягивают панель за размер вкладок.
         for _ in range(3):
             main.tabs.new_tab()
@@ -126,8 +129,12 @@ class WorkspaceTests(unittest.TestCase):
         main.resize(680, 440)
         main.show()
         self.app.processEvents()
-        self.assertLessEqual(main.tabs.bar.width(), main.width() - 32)
+        bar = main.tabs.bar
+        self.assertLessEqual(bar.width(), main.width() - 32)
         self.assertLessEqual(main.tabs.plus.geometry().right(), main.width() - 16)
+        tab = bar.tabRect(bar.currentIndex()).translated(bar.pos())
+        self.assertEqual(main.tabs.plus.geometry().top(), tab.top())
+        self.assertEqual(main.tabs.plus.geometry().bottom(), tab.bottom())
 
     def test_all_tabs_can_be_selected_when_narrow(self):
         main = self.window()

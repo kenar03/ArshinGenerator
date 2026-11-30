@@ -13,13 +13,39 @@ from .common import message, selected
 DEFAULT_TAB_TITLE = "Новая вкладка"
 
 
+class WorkspaceTabBar(QTabBar):
+    def __init__(self, plus):
+        super().__init__()
+        self.plus = plus
+
+    def tabLayoutChange(self):
+        super().tabLayoutChange()
+        self.align_plus()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.align_plus()
+
+    def align_plus(self):
+        if self.count():
+            height = self.tabRect(0).height()
+            if height > 0:
+                self.plus.setFixedSize(height, height)
+
+
 class WorkspaceTabs:
     def __init__(self, window):
         self.window = window
         self.workspaces, self.active = self.load()
         self.layout = QHBoxLayout()
         self.layout.setSpacing(4)
-        self.bar = QTabBar()
+        self.plus = QToolButton()
+        self.plus.setText("+")
+        self.plus.setObjectName("newWorkspaceTab")
+        self.plus.setAccessibleName("Создать вкладку")
+        self.plus.setToolTip("Создать вкладку")
+        self.plus.clicked.connect(lambda: self.new_tab())
+        self.bar = WorkspaceTabBar(self.plus)
         self.bar.setExpanding(False)
         self.bar.setUsesScrollButtons(True)
         self.bar.setDrawBase(False)
@@ -37,12 +63,6 @@ class WorkspaceTabs:
         self.bar.customContextMenuRequested.connect(self.tab_menu)
         self.bar.tabBarDoubleClicked.connect(self.rename_tab)
         self.layout.addWidget(self.bar, alignment=Qt.AlignmentFlag.AlignBottom)
-        self.plus = QToolButton()
-        self.plus.setText("+")
-        self.plus.setAccessibleName("Создать вкладку")
-        self.plus.setToolTip("Создать вкладку")
-        self.plus.clicked.connect(lambda: self.new_tab())
-        self.plus.setFixedHeight(max(self.bar.sizeHint().height(), self.plus.sizeHint().height()))
         self.layout.addWidget(self.plus, alignment=Qt.AlignmentFlag.AlignBottom)
         self.layout.addStretch(1)
 

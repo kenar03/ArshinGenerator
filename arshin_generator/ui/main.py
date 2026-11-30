@@ -10,7 +10,7 @@ import sqlite3
 from PySide6.QtCore import QEvent, QModelIndex, QSignalBlocker, QStandardPaths, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QBoxLayout, QFrame, QComboBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLineEdit, QMainWindow, QMenu, QToolButton,
+    QBoxLayout, QFrame, QComboBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLineEdit, QMainWindow,
     QVBoxLayout, QWidget,
 )
 
@@ -31,6 +31,7 @@ from .export_confirmation import confirm_export_plan, confirm_repeat_export
 from .protocol_list import STATUS_FILTERS, ProtocolCheckDelegate, ProtocolHeader, ProtocolTableModel
 from .protocols import ProtocolPage
 from .pdf import PdfControls
+from .split_button import SplitButton
 from .workflow import SettingsPage
 from .workspace_tabs import WorkspaceTabs
 from .window_preferences import restore_columns, restore_geometry, save_preferences
@@ -204,51 +205,29 @@ class MainWindow(QMainWindow):
         self.action_bar = QHBoxLayout()
         self.file_actions = QHBoxLayout()
         self.export_actions = QHBoxLayout()
-        self.add_btn = QToolButton()
-        self.add_btn.setText("Добавить протоколы")
-        self.add_btn.setObjectName("menuButton")
-        self.add_btn.clicked.connect(self.pick_files)
-        self.add_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
-        add = QMenu(self.add_btn)
-        add.addAction("Выбрать папку…", self.pick_folder)
-        self.add_btn.setMenu(add)
+        self.add_btn = SplitButton("Добавить протоколы", self.pick_files)
+        self.add_btn.menu().addAction("Выбрать папку…", self.pick_folder)
         self.file_actions.addWidget(self.add_btn)
         self.remove_btn = button("Удалить выбранные", self.remove_protocols)
         self.file_actions.addWidget(self.remove_btn)
-        self.recheck_btn = QToolButton()
-        self.recheck_btn.setText("Перепроверить")
-        self.recheck_btn.setObjectName("menuButton")
-        self.recheck_btn.clicked.connect(lambda: self.reload_protocols())
-        self.recheck_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
-        reload_menu = QMenu(self.recheck_btn)
+        self.recheck_btn = SplitButton("Перепроверить", lambda: self.reload_protocols())
+        reload_menu = self.recheck_btn.menu()
         reload_menu.addAction("Перепроверить изменённые", lambda: self.reload_protocols())
         reload_menu.addAction("Перепроверить все протоколы", lambda: self.reload_protocols(full=True))
-        self.recheck_btn.setMenu(reload_menu)
         self.file_actions.addWidget(self.recheck_btn)
         self.file_actions.addStretch()
-        self.export_btn = QToolButton()
-        self.export_btn.setText("Сформировать XML")
-        self.export_btn.setObjectName("primary")
-        self.export_btn.clicked.connect(self.export_xml)
-        self.export_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
-        export_menu = QMenu(self.export_btn)
+        self.export_btn = SplitButton("Сформировать XML", self.export_xml, color="xml")
+        export_menu = self.export_btn.menu()
         self.export_all_action = export_menu.addAction("Все протоколы", self.export_xml)
         self.export_ready_action = export_menu.addAction("Только готовые протоколы", self.export_ready_xml)
-        self.export_btn.setMenu(export_menu)
         self.export_actions.addStretch()
         self.export_actions.addWidget(self.export_btn)
         self.pdf = PdfControls(self)
-        self.export_actions.addLayout(self.pdf.buttons)
+        self.export_actions.addWidget(self.pdf.button)
         self.action_bar.setSpacing(14)
         self.action_bar.addLayout(self.file_actions)
         self.action_bar.addLayout(self.export_actions)
         layout.addLayout(self.action_bar)
-        controls = (self.add_btn, self.remove_btn, self.recheck_btn, self.export_btn, self.pdf.action, self.pdf.arrow)
-        for control in controls:
-            control.ensurePolished()
-        height = max(control.sizeHint().height() for control in controls)
-        for control in controls:
-            control.setMinimumHeight(height)
 
         search_row = QHBoxLayout()
         self.search_input = QLineEdit()

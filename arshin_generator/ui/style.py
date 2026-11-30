@@ -51,26 +51,32 @@ QPushButton#primary, QToolButton#primary {{
 QPushButton#primary:hover, QToolButton#primary:hover {{ background: {ACCENT_HOVER}; }}
 QPushButton#primary:pressed, QToolButton#primary:pressed {{ background: {ACCENT_PRESSED}; }}
 QPushButton#primary:focus, QToolButton#primary:focus {{ border-color: {SURFACE}; outline: 1px solid {FOCUS}; }}
-QToolButton#primary {{ padding-right: 6px; }}
-QToolButton#menuButton::menu-button, QToolButton#primary::menu-button {{
-    width: 18px; border-left: 1px solid {BORDER};
+QPushButton[splitColor="xml"] {{
+    color: {SURFACE}; background: {ACCENT}; border-color: {ACCENT};
 }}
-QToolButton#primary::menu-button {{ border-left: 1px solid #6d87a2; }}
-QToolButton::menu-indicator {{ width: 10px; height: 10px; subcontrol-origin: padding; subcontrol-position: center; }}
-QToolButton#pdfAction, QToolButton#pdfMenu {{
+QPushButton[splitColor="xml"]:hover {{ background: {ACCENT_HOVER}; }}
+QPushButton[splitColor="xml"]:pressed {{ background: {ACCENT_PRESSED}; }}
+QPushButton[splitColor="pdf"] {{
     color: {SURFACE}; background: {PDF_ACCENT}; border-color: {PDF_ACCENT};
 }}
-QToolButton#pdfAction {{ border-top-right-radius: 0; border-bottom-right-radius: 0; }}
-QToolButton#pdfMenu {{ border-left: 1px solid #60927d; border-top-left-radius: 0; border-bottom-left-radius: 0;
-    padding: 5px 4px; min-width: 18px; max-width: 22px; }}
-QToolButton#pdfMenu::menu-indicator {{ image: none; }}
-QToolButton#pdfAction:hover, QToolButton#pdfMenu:hover {{ background: {PDF_HOVER}; }}
-QToolButton#pdfAction:pressed, QToolButton#pdfMenu:pressed {{ background: {PDF_PRESSED}; }}
+QPushButton[splitColor="pdf"]:hover {{ background: {PDF_HOVER}; }}
+QPushButton[splitColor="pdf"]:pressed {{ background: {PDF_PRESSED}; }}
+QPushButton[splitPart="action"] {{
+    border-right: 0; border-top-right-radius: 0; border-bottom-right-radius: 0;
+}}
+QPushButton[splitPart="menu"] {{
+    border-top-left-radius: 0; border-bottom-left-radius: 0; padding-left: 0; padding-right: 0;
+}}
+QPushButton[splitPart="menu"]::menu-indicator {{ image: none; width: 0; }}
+QPushButton[splitPart="menu"][splitColor="xml"] {{ border-left-color: #6d87a2; }}
+QPushButton[splitPart="menu"][splitColor="pdf"] {{ border-left-color: #60927d; }}
+QPushButton[splitColor="xml"]:focus, QPushButton[splitColor="pdf"]:focus {{ border-color: {SURFACE}; }}
 QPushButton:disabled, QToolButton:disabled, QPushButton#primary:disabled, QToolButton#primary:disabled,
-QToolButton#pdfAction:disabled, QToolButton#pdfMenu:disabled {{
+QPushButton[splitColor]:disabled, QPushButton[splitPart="menu"][splitColor]:disabled {{
     color: {DISABLED_INK}; background: {DISABLED_SURFACE}; border-color: {BORDER};
 }}
 QTabBar QToolButton {{ padding: 0; min-height: 0; }}
+QToolButton#newWorkspaceTab {{ padding: 0; min-height: 0; }}
 QTabBar::close-button {{ image: url("{TAB_CLOSE}"); width: 16px; height: 16px; border-radius: 2px; }}
 QTabBar::close-button:hover {{ background: {SURFACE}; }}
 QProgressBar {{ border: 1px solid {BORDER}; background: {HEADER}; border-radius: 2px; min-height: 7px; max-height: 7px; }}

@@ -2,13 +2,14 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QThread, Qt, QUrl, Signal
+from PySide6.QtCore import QObject, QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QMenu, QMessageBox, QProgressBar, QToolButton, QWidget
+from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QMessageBox, QProgressBar, QWidget
 
 from ..pdf_export import check_folder, create_pdfs, plan_pdf
 from ..readers import EXTENSIONS
 from .common import apply_dialog_icon, button, label, message
+from .split_button import SplitButton
 
 
 class PdfThread(QThread):
@@ -38,25 +39,13 @@ class PdfControls(QObject):
         self.thread = None
         self.selecting = False
         self.batches = {}
-        self.action = QToolButton()
-        self.action.setText("Создать PDF")
-        self.action.setObjectName("pdfAction")
-        self.arrow = QToolButton()
-        self.arrow.setObjectName("pdfMenu")
-        self.arrow.setArrowType(Qt.ArrowType.DownArrow)
-        self.arrow.setMinimumWidth(18)
-        self.arrow.setMaximumWidth(22)
-        self.arrow.setAccessibleName("Выбор протоколов для PDF")
-        self.arrow.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.buttons = QHBoxLayout()
-        self.buttons.setSpacing(0)
-        self.buttons.addWidget(self.action)
-        self.buttons.addWidget(self.arrow)
-        self.action.clicked.connect(lambda: self.start())
-        menu = QMenu(self.arrow)
+        self.button = SplitButton("Создать PDF", lambda: self.start(),
+                                  color="pdf", menu_label="Выбор протоколов для PDF")
+        self.action = self.button.action
+        self.arrow = self.button.arrow
+        menu = self.button.menu()
         menu.addAction("Выбрать файлы…", lambda: self.start(self.window.choose_input_files()))
         menu.addAction("Выбрать папку с протоколами…", self.source_folder)
-        self.arrow.setMenu(menu)
 
         self.footer = QWidget()
         row = QHBoxLayout(self.footer)

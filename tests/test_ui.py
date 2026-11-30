@@ -17,8 +17,8 @@ from PySide6.QtCore import QEventLoop, QTimer, Qt
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QFileDialog, QFormLayout, QLabel, QLineEdit, QPushButton, QRadioButton, QTableView,
-    QTreeWidget,
+    QApplication, QComboBox, QDialog, QFileDialog, QFormLayout, QLabel, QLineEdit, QPushButton, QRadioButton, QStyle,
+    QStyleOptionButton, QTableView, QTreeWidget,
 )
 
 from arshin_generator.arshin import (NS, SCHEMA_HASH, Schema, export, format_packets, open_xml, result_element,
@@ -1494,6 +1494,11 @@ class InterfaceTests(unittest.TestCase):
                 main.pdf.arrow.menu().actions()[0].trigger()
                 destination.assert_called_once()
                 self.assertIsNone(main.pdf.thread)
+            with patch.object(main, "choose_input_folder", return_value=root), \
+                    patch.object(main.pdf, "destination", return_value=None) as destination:
+                main.pdf.arrow.menu().actions()[1].trigger()
+                destination.assert_called_once()
+                self.assertFalse(main.protocols)
 
             main.protocols = [protocol]
             main.recheck()
@@ -1686,20 +1691,71 @@ class InterfaceTests(unittest.TestCase):
             self.assertTrue(reopened.can_export)
             reopened.close()
 
-    def test_pdf_toolbar_fits_narrow_and_wide_windows(self):
+    def test_action_toolbar_fits_full_text_and_wraps_whole_groups(self):
         with TemporaryDirectory() as directory:
             main = self.window(Path(directory))
             main.show()
-            buttons = (main.add_btn, main.remove_btn, main.recheck_btn,
-                       main.export_btn, main.pdf.action)
-            for width in (680, 1000):
-                main.resize(width, 550)
-                self.app.processEvents()
-                for control in buttons:
-                    self.assertGreaterEqual(control.width(), control.minimumSizeHint().width(), control.text())
-                self.assertLessEqual(abs(main.export_btn.geometry().center().y()
-                                         - main.pdf.action.geometry().center().y()), 1)
-                self.assertLess(main.export_btn.geometry().right(), main.pdf.action.x())
+            split_buttons = (main.add_btn, main.recheck_btn, main.export_btn, main.pdf.button)
+            labels = [control.action for control in split_buttons] + [main.remove_btn]
+            left = (main.add_btn, main.remove_btn, main.recheck_btn)
+            right = (main.export_btn, main.pdf.button)
+            for width, wrapped in ((900, False), (main.minimumWidth(), True), (1000, False)):
+                with self.subTest(width=width):
+                    main.resize(width, 550)
+                    self.app.processEvents()
+                    for button in labels:
+                        option = QStyleOptionButton()
+                        button.initStyleOption(option)
+                        area = button.style().subElementRect(QStyle.SubElement.SE_PushButtonContents, option, button)
+                        metrics = button.fontMetrics()
+                        self.assertGreaterEqual(area.width(), metrics.horizontalAdvance(button.text()), button.text())
+                        self.assertGreaterEqual(area.width(), metrics.boundingRect(button.text()).width(), button.text())
+                        self.assertGreaterEqual(area.height(), metrics.height(), button.text())
+                        self.assertEqual(button.font(), main.remove_btn.font())
+                        self.assertEqual(button.height(), main.remove_btn.height())
+                    for control in split_buttons:
+                        self.assertEqual(control.arrow.width(), split_buttons[0].arrow.width())
+                        self.assertEqual(control.arrow.height(), control.action.height())
+                        self.assertEqual(control.arrow.y(), control.action.y())
+                        self.assertEqual(control.arrow.x(), control.action.geometry().right() + 1)
+                    for group in (left, right):
+                        self.assertEqual(len({control.y() for control in group}), 1)
+                        for control in group:
+                            self.assertTrue(main.protocol_page.rect().contains(control.geometry()))
+                        for before, after in zip(group, group[1:]):
+                            self.assertLess(before.geometry().right(), after.x())
+                    if wrapped:
+                        self.assertGreater(right[0].y(), left[0].geometry().bottom())
+                    else:
+                        self.assertEqual(right[0].y(), left[0].y())
+                        self.assertLess(left[-1].geometry().right(), right[0].x())
+
+    def test_split_button_opens_menu_with_mouse_and_keyboard(self):
+        with TemporaryDirectory() as directory:
+            main = self.window(Path(directory))
+            main.show()
+            self.app.processEvents()
+            control = main.add_btn
+            menu = control.menu()
+            openings = []
+
+            def close_menu():
+                openings.append(menu)
+                QTimer.singleShot(0, menu.close)
+
+            menu.aboutToShow.connect(close_menu)
+            with patch.object(main, "choose_input_files", return_value=[]) as choose_files:
+                control.action.setFocus()
+                QTest.keyClick(control.action, Qt.Key.Key_Space)
+                choose_files.assert_called_once()
+                self.assertFalse(openings)
+                QTest.keyClick(control.action, Qt.Key.Key_Tab)
+                self.assertTrue(control.arrow.hasFocus())
+                QTest.keyClick(control.arrow, Qt.Key.Key_Space)
+                self.assertEqual(len(openings), 1)
+                QTest.mouseClick(control.arrow, Qt.MouseButton.LeftButton)
+                self.assertEqual(len(openings), 2)
+                choose_files.assert_called_once()
 
     def test_pdf_selects_destination_runs_with_xml_unavailable_and_reports_progress(self):
         with TemporaryDirectory() as directory:
