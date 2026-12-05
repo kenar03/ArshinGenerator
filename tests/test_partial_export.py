@@ -83,7 +83,7 @@ class PartialExportTests(unittest.TestCase):
                 [row] = db.execute("select data from export_items where export_id=?", (entry["id"],)).fetchall()
                 self.assertEqual(json.loads(row[0])["digest"], good.digest)
                 self.assertEqual(json.loads(row[0])["export_mode"], "ready_only")
-            self.assertIn("XML сохранён: 1 записей из 1 протоколов", main.notice.text())
+            self.assertIn("XML сохранён: 1 записей из 1 протоколов", main.pdf.status.text())
 
     def test_preflight_limits_disk_reads_and_lists_unavailable_changed_and_unready_before_cancel(self):
         with registry_http() as server:
@@ -122,7 +122,7 @@ class PartialExportTests(unittest.TestCase):
             self.assertEqual([paths for _, paths in calls], [[good.path, changed.path, unavailable.path]])
             self.assertNotEqual(calls[0][0], current_thread)
             self.assertEqual(main.workspace.file_issues, {changed.path: CHANGED, unavailable.path: UNAVAILABLE})
-            self.assertIn("Готово 1", main.summary.text())
+            self.assertIn("Готово СИ: 1", main.summary.text())
             self.assertFalse(main.storage.history())
             self.assertEqual(main.source_model.marked_paths, {good.path})
             self.assertEqual(server.calls, before)
@@ -249,7 +249,7 @@ class PartialExportTests(unittest.TestCase):
             self.assertEqual(filenames, [f"СИ-Экспорт_{date.today().isoformat()}_{i:03d}.xml" for i in (1, 2)])
             self.assertEqual([self.serials(self.root / file, main) for file in filenames], [["008B6"], ["009B6"]])
             self.assertEqual(len(json.loads(entry["excluded"])), 2)
-            self.assertIn("файлов 2", main.notice.text())
+            self.assertIn("файлов 2", main.pdf.status.text())
 
     def test_mixed_readers_full_and_partial_xml_and_history(self):
         with registry_http() as server, patch.object(readers, "READERS", (*readers.READERS, OtherReader)):

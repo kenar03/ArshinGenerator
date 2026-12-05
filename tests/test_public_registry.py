@@ -17,7 +17,7 @@ from urllib.request import ProxyHandler, build_opener
 from arshin_generator.arshin import NS, Schema, format_packets
 from arshin_generator.domain import Equipment
 from arshin_generator.public_registry import REGISTRY_TTL, PublicClient, PublicDataError, RegistryCycle, official_type_title
-from arshin_generator.registry import lookup_equipment, lookup_key, resolve, resolve_many
+from arshin_generator.registry import EquipmentLookup, lookup_equipment, lookup_key, resolve, resolve_many
 from arshin_generator.storage import Storage
 from arshin_generator.validation import check
 from arshin_generator.verification import RegistrySession
@@ -139,6 +139,17 @@ class FixtureClient:
 
 
 class RegistryLookupTests(unittest.TestCase):
+    def test_registry_progress_for_small_and_large_batches(self):
+        for size, stride in ((50, 1), (51, 8)):
+            with self.subTest(size=size):
+                events = []
+                goal = etalon()
+                with patch("arshin_generator.verification.exact_type", return_value={"title": "Учебный тип"}), \
+                        patch("arshin_generator.verification.lookup_equipment", return_value=EquipmentLookup("found", "")):
+                    RegistrySession().check({"equipment": (goal, DAY)}, {str(i) for i in range(size - 1)},
+                                            progress=lambda done, total: events.append((done, total)))
+                self.assertEqual(events, [(n, size) for n in [*range(stride, size, stride), size]])
+
     def setUp(self):
         self.first = mieta("100001", "32777.06.2Р.01000001", "ГПС 1")
         self.second = mieta("100002", "32777.06.2Р.01000002", "ГПС 2")

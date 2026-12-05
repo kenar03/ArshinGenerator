@@ -2,16 +2,15 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import date
 from hashlib import sha256
+import json
 from pathlib import Path
-from posixpath import normpath
+import runpy
 import sqlite3
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
-from zipfile import ZipFile
 
-from lxml import etree
 from openpyxl import Workbook, load_workbook
 
 from arshin_generator.arshin import (
@@ -30,15 +29,16 @@ from arshin_generator.validation import INVALID_STICKER, check, empty_protocol_i
 
 ROOT = Path(__file__).resolve().parents[1]
 MATERIALS = ROOT / "Файлы для задания"
-SAMPLE = MATERIALS / "П-Т1-з2-1260-26.xlsm"
-INCOMPLETE = MATERIALS / "П-Т1-з2-1261-26.xlsm"
-TEMPLATE = MATERIALS / "П-Т1-з2-!!!!!-26.xltm"
-JOURNAL = MATERIALS / "Журнал.xlsx"
-if not JOURNAL.is_file():
-    JOURNAL = MATERIALS / "Журнал регистрации поверок 2026 — этап 3.1.xlsm"
-XML_EXAMPLE = MATERIALS / "arshin_export_example.xml"
+TEMPLATE = MATERIALS / "TSP_TSM_Reference_Template.xltm"
+JOURNAL = MATERIALS / "Journal_Reference.xlsm"
 REFERENCE_SCHEMA = ROOT / "arshin_generator" / "schemas" / "import.2022-12-21.xsd"
 SAMPLE_METHOD = "ГОСТ 8.461-2009 Термопреобразователи сопротивления из платины, меди и никеля. Методика поверки"
+CONTROL_EQUIPMENT = (
+    ("101", "10000-10", "СИ"), ("201", "90001.06.2Р.00000001", "Эталон"),
+    ("201", "90001.06.2Р.00000002", "Эталон"), ("102", "10001-10", "СИ"),
+    ("202", "90002.06.2Р.00000001", "Эталон"), ("203", "90003.06.2Р.00000001", "Эталон"),
+    ("203", "90003.06.2Р.00000002", "Эталон"), ("103", "10002-10", "СИ"),
+)
 
 
 class NormalizationTests(unittest.TestCase):
@@ -93,9 +93,15 @@ class NormalizationTests(unittest.TestCase):
 
 class MaterialTests(unittest.TestCase):
     def test_supplied_workbooks_are_read_only(self):
-        before = {path: sha256(path.read_bytes()).hexdigest() for path in (SAMPLE, INCOMPLETE, TEMPLATE, JOURNAL)}
-        sample = read_protocol(SAMPLE)
-        self.assertEqual(sample.digest, before[SAMPLE])
+        with TemporaryDirectory() as directory:
+            self.check_workbooks(Path(directory))
+
+    def check_workbooks(self, root):
+        sample_path = control_protocol(root / "Контрольный.xlsx")
+        incomplete_path = control_protocol(root / "Незавершённый.xlsx", complete=False)
+        before = {path: sha256(path.read_bytes()).hexdigest() for path in (sample_path, incomplete_path, TEMPLATE, JOURNAL)}
+        sample = read_protocol(sample_path)
+        self.assertEqual(sample.digest, before[sample_path])
         self.assertEqual(sample.reader, "rtd-v1")
         self.assertEqual(sample.declared, 25)
         self.assertEqual([r.serial for r in sample.instruments], [f"{i:03d}W6" for i in range(9, 34)])
@@ -103,35 +109,32 @@ class MaterialTests(unittest.TestCase):
                             for i in sample.instruments))
         self.assertEqual(sample.reader_name, "ТСП/ТСМ")
         self.assertEqual(sample.fields["modification"].value, "ТСМ-0193-01")
-        self.assertCountEqual([(e.serial, e.registration or e.type_number) for e in sample.equipment], [
-            ("83046", "4542-74"), ("3342", "32777.06.2Р.01504903"), ("3342", "32777.06.2Р.01504902"),
-            ("231024843", "58550-14"), ("10253831", "19973.06.4Р.01149311"),
-            ("21-5558L", "80030.20.3Р.01538249"), ("21-5558L", "80030.20.3Р.01538250"),
-        ])
+        self.assertCountEqual([(e.serial, e.registration or e.type_number) for e in sample.equipment],
+                              [(serial, identifier) for serial, identifier, _ in CONTROL_EQUIPMENT[:7]])
         results = check([sample], {}, [])
         self.assertTrue(all(r.value("outcome") == "pass" for r in results))
         for key, value in {
             "modification": "ТСМ-0193-01", "sign_pass": True, "sign_mi": False,
             "valid_date": "2030-11-21",
-            "owner": 'ООО "ЧТП"', "metrologist": "Еремеева А.В.", "verification_date": "2026-11-22",
+            "owner": "Синтетический владелец", "metrologist": "Тестова А.В.", "verification_date": "2026-11-22",
             "temperature": "21,6 °C", "pressure": "99,83 кПа", "humidity": "30 %", "other": "220 В",
             "type_number": "56560-14", "method": SAMPLE_METHOD,
         }.items():
             with self.subTest(field=key):
                 self.assertEqual([r.value(key) for r in results], [value] * 25)
         self.assertTrue(all(not r.value("sticker") for r in results))
-        self.assertFalse(any("учебн" in issue.casefold() for r in results for issue in r.issues))
+        self.assertFalse(any("средство испытаний" in issue.casefold() for r in results for issue in r.issues))
         template = read_protocol(TEMPLATE)
-        self.assertEqual(template.reader, sample.reader)
+        self.assertEqual(template.reader, "TSP_TSM_V2")
         self.assertEqual(template.instruments, [])
         self.assertEqual(len(template.equipment), 9)
         self.assertEqual(template.fields["equipment_list"].source, "Оборудование!F2:F301")
         self.assertEqual(template.fields["report_results"].source, "Отчёт!A335")
         self.assertEqual(template.fields["marking"].source, "Отчёт!A352")
-        self.assertIn("Отчёт!A336", template.fields["aggregate"].source)
+        self.assertEqual(template.fields["aggregate"].source, "Таблицы!C19")
         self.assertTrue(template.issues)
         self.assertIn("ячейку B5", " ".join(empty_protocol_issues(template, {}, {})))
-        incomplete = read_protocol(INCOMPLETE)
+        incomplete = read_protocol(incomplete_path)
         self.assertEqual(len(incomplete.instruments), 25)
         self.assertEqual(sum(len(item.elements) for item in incomplete.instruments), 50)
         records = check([incomplete], {}, [], check_registry=False)
@@ -145,7 +148,21 @@ class MaterialTests(unittest.TestCase):
         schema = Schema()
         self.assertEqual(schema.hash, SCHEMA_HASH)
         self.assertEqual(schema.path.read_bytes(), (MATERIALS / "import.2020-06-19.xsd").read_bytes())
-        _, messages, details = open_xml(XML_EXAMPLE, schema)
+        # Самостоятельный образец с одним дефектом: средства поверки не перечислены.
+        payload = f'''<gost:application xmlns:gost="{NS}"><gost:result>
+            <gost:miInfo><gost:singleMI><gost:mitypeNumber>56560-14</gost:mitypeNumber>
+            <gost:manufactureNum>001B6</gost:manufactureNum><gost:modification>ТСМ-0193-01</gost:modification>
+            </gost:singleMI></gost:miInfo><gost:signCipher>ВЦЯ</gost:signCipher><gost:miOwner>Учебная лаборатория</gost:miOwner>
+            <gost:vrfDate>2026-11-22</gost:vrfDate><gost:validDate>2030-11-21</gost:validDate>
+            <gost:type>1</gost:type><gost:calibration>false</gost:calibration>
+            <gost:applicable><gost:signPass>true</gost:signPass><gost:signMi>false</gost:signMi></gost:applicable>
+            <gost:docTitle>Методика для испытаний</gost:docTitle><gost:metrologist>Тестова А.В.</gost:metrologist><gost:means/>
+            <gost:conditions><gost:temperature>21 °C</gost:temperature><gost:pressure>100 кПа</gost:pressure>
+            <gost:hymidity>30 %</gost:hymidity></gost:conditions></gost:result></gost:application>'''
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "Неполный.xml"
+            path.write_text(payload, encoding="utf-8")
+            _, messages, details = open_xml(path, schema)
         self.assertEqual(len(messages), 1)
         self.assertIn("наличие средств", messages[0])
         self.assertTrue(details)
@@ -273,7 +290,7 @@ class RtdTemplateTests(unittest.TestCase):
     def test_new_catalog_empty_or_invalid_category_reports_cell(self):
         empty = fixture(self.root / "empty.xlsx", "Новый", "001B6", customize=lambda b: self.extended_layout(b, 0))
         self.assertFalse(empty.equipment)
-        self.assertIn("знаком «+» в Оборудование!F2:F301", " ".join(check([empty], {}, [], check_registry=False)[0].blockers))
+        self.assertIn("знаком «+» на листе «Оборудование»", " ".join(check([empty], {}, [], check_registry=False)[0].blockers))
 
         def incorrect(book):
             self.extended_layout(book, 1)
@@ -292,7 +309,8 @@ class RtdTemplateTests(unittest.TestCase):
         self.assertEqual(p.fields["marking"].source, "Отчёт!A356")
         self.assertEqual(p.fields["report_results"].source, "Отчёт!A339")
         self.assertEqual(p.report_outcome, "fail")
-        self.assertIn("Таблицы!C19 и Отчёт!A340", " ".join(p.issues))
+        self.assertIn("Итоговые заключения расходятся", " ".join(p.issues))
+        self.assertIn("Отчёт!A340", p.fields["aggregate"].source)
 
     def test_class_c_validates_only_point_zero_for_each_sensitive_element(self):
         for grade in ("AA", "A", "B", "С", "C"):
@@ -321,7 +339,8 @@ class RtdTemplateTests(unittest.TestCase):
                 table[f"G{row}"].value = None
 
         p = fixture(self.root / "bad.xlsx", "Допуск", "001B6", dual=True, inconsistent=(0, 2), customize=class_c)
-        self.assertIn("Данные!I3, Таблицы!C37:J37", p.instruments[0].problem)
+        self.assertIn("Результаты измерений не соответствуют заключению", p.instruments[0].problem)
+        self.assertEqual(p.instruments[0].elements[1].source, "Данные!I3, Таблицы!C37:J37")
         fail = fixture(self.root / "failed.xlsx", "Допуск", "001B6", outcome=rtd.FAIL, dual=True, customize=class_c)
         self.assertEqual(fail.instruments[0].outcome, "fail")
         self.assertFalse(fail.issues)
@@ -467,32 +486,34 @@ class RtdTemplateTests(unittest.TestCase):
         self.assertIn("Уточните границы диапазонов", protocol.serial_issue)
 
 
-def sample_copy_with_kind(path, kind):
-    """Make an isolated test copy, retaining the original formula values and macros."""
-    namespace = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
-    rels_uri = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-    with ZipFile(SAMPLE) as original, ZipFile(path, "w") as copied:
-        workbook = etree.fromstring(original.read("xl/workbook.xml"))
-        sheet = workbook.find(f".//{{{namespace}}}sheet[@name='Таблицы']")
-        rel_id = sheet.get(f"{{{rels_uri}}}id")
-        rels = etree.fromstring(original.read("xl/_rels/workbook.xml.rels"))
-        target = next(rel.get("Target") for rel in rels if rel.get("Id") == rel_id)
-        name = target.lstrip("/") if target.startswith("/") else normpath(f"xl/{target}")
-        for item in original.infolist():
-            contents = original.read(item)
-            if item.filename == name:
-                sheet = etree.fromstring(contents)
-                row = sheet.find(f".//{{{namespace}}}row[@r='1']")
-                cell = row.find(f"{{{namespace}}}c[@r='B1']")
-                if cell is None:
-                    cell = etree.Element(f"{{{namespace}}}c", r="B1")
-                    row.insert(1, cell)
-                for child in list(cell):
-                    cell.remove(child)
-                cell.set("t", "inlineStr")
-                etree.SubElement(etree.SubElement(cell, f"{{{namespace}}}is"), f"{{{namespace}}}t").text = kind
-                contents = etree.tostring(sheet, encoding="utf-8")
-            copied.writestr(item, contents)
+def control_protocol(path, *, complete=True, kind="первичной"):
+    """Воспроизводимый старый протокол на 25 СИ с двумя ЧЭ и двумя точками."""
+    def customize(book):
+        table, data, catalog = (book[name] for name in ("Таблицы", "Данные", "Оборудование"))
+        serials = [f"{index:03d}W6" for index in range(9, 34)]
+        table["B19"] = "№009W6–033W6"
+        table["B6"] = 99.83
+        for index, serial in enumerate(serials):
+            for row in (index * 2 + 2, index * 2 + 3):
+                for column in "DFGH":
+                    data[f"{column}{row}"] = serial
+        catalog["F1"] = "Используется"
+        for row, (serial, identifier, category) in enumerate(CONTROL_EQUIPMENT[:7 if complete else 8], 2):
+            for column, value in zip("ABCDF", (identifier, f"Средство испытаний {row}", serial, category, "+")):
+                catalog[f"{column}{row}"] = value
+        report = book["Отчёт"]
+        report["A335"] = "Результаты поверки: см. приложение"
+        report["A336"] = "Заключение: СИ годны к применению."
+        report["A345"] = "Приложение к протоколу поверки"
+        report["A352"] = "ТСМ-0193-01-100"
+        report["A353"], report["C353"], report["D353"] = "№", "Т, °С", "Rэт"
+        if not complete:
+            for cell in ("B1", "B5", "B6", "B7"):
+                table[cell] = None
+
+    fixture(path, "П-Т1-з2-1260-26", "", count=25, dual=True, complete=complete, sticker="",
+            model="ТСМ-0193", method=SAMPLE_METHOD, day=date(2026, 11, 22), kind=kind,
+            temperature=21.6, customize=customize)
     return path
 
 
@@ -515,6 +536,15 @@ class WorkflowTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_release_upgrade_fixture_seeds_current_history_schema(self):
+        script = ROOT / "packaging" / "seed-upgrade.py"
+        with patch("sys.argv", [str(script), str(self.storage.path), str(self.root), "3.0.0"]):
+            runpy.run_path(str(script))
+        [batch] = self.storage.history()
+        self.assertEqual(batch["rules"], "3.0.0")
+        self.assertEqual(json.loads(batch["files"]), ["Контрольный XML.xml"])
+        self.assertEqual(batch["mode"], "")
 
     def checked(self, *protocols):
         return check(protocols, self.storage.confirmations(), self.storage.entries(), laboratory=self.storage.laboratory())
@@ -779,9 +809,9 @@ class WorkflowTests(unittest.TestCase):
 
         opposite = fixture(self.root / "opposite.xlsx", "ТЕСТ-ПРОТИВОРЕЧИЕ", "019B6", dual=True,
                            outcome="НЕ СООТВЕТСТВУЕТ", positive_report=True)
-        self.assertIn("заключение расходится с измерениями", " ".join(self.checked(opposite)[0].blockers))
+        self.assertIn("Результаты измерений не соответствуют итоговому заключению", " ".join(self.checked(opposite)[0].blockers))
         stale = fixture(self.root / "stale.xlsx", "ТЕСТ-КЭШ-ФОРМУЛЫ", "019B6", dual=True, inconsistent=(0, 2))
-        self.assertIn("расходится с допусками", " ".join(self.checked(stale)[0].blockers))
+        self.assertIn("Результаты измерений не соответствуют заключению", " ".join(self.checked(stale)[0].blockers))
 
         positive = fixture(self.root / "positive.xlsx", "ТЕСТ-ДВА-ПРИГОДЕН", "019B6", dual=True, sticker="")
         result = self.checked(positive)[0]
@@ -1086,8 +1116,8 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "29 февраля"):
             expiry_before_anniversary(date(2024, 2, 29), 1)
 
-        for given, interval, expected in ((None, 4, "ячейку B24"), (date(2026, 11, 22), None, "ячейку K27"),
-                                           (date(2026, 11, 22), 1.5, "ячейку K27"), (date(2024, 2, 29), 1, "29 февраля")):
+        for given, interval, expected in ((None, 4, "ячейку B24"), (date(2026, 11, 22), None, "межповерочный интервал в полных годах (Таблицы, K27)"),
+                                           (date(2026, 11, 22), 1.5, "межповерочный интервал в полных годах (Таблицы, K27)"), (date(2024, 2, 29), 1, "29 февраля")):
             with self.subTest(given=given, interval=interval):
                 protocol = fixture(self.root / "expiry.xlsx", "ТЕСТ-СРОК", "001B6", day=given, interval=interval)
                 self.assertIn(expected, " ".join(self.checked(protocol)[0].blockers))

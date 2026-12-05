@@ -3,20 +3,44 @@ import logging
 import sqlite3
 
 from PySide6.QtCore import QSignalBlocker, Qt
-from PySide6.QtWidgets import QHBoxLayout, QInputDialog, QMenu, QTabBar, QToolButton
+from PySide6.QtGui import QColor, QPainter
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QInputDialog, QMenu, QTabBar, QToolButton
 
 from ..storage import encode
 from ..workspace import SESSION_SETTING, Workspace, restore_session, session_data
 from .common import message, selected
+from .style import BORDER, CANVAS
 
 
 DEFAULT_TAB_TITLE = "Новая вкладка"
+
+
+class WorkspaceTabLine(QFrame):
+    def __init__(self, bar):
+        super().__init__()
+        self.bar = bar
+        self.setFixedHeight(1)
+        bar.currentChanged.connect(lambda *_: self.update())
+        bar.tabMoved.connect(lambda *_: self.update())
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(BORDER))
+        if self.bar.currentIndex() >= 0:
+            tab = self.bar.tabRect(self.bar.currentIndex())
+            bound = min((child.x() for child in self.bar.findChildren(QToolButton) if child.isVisible()),
+                        default=self.bar.width()) if self.bar.width() < self.bar.sizeHint().width() else self.bar.width()
+            left = max(0, tab.left()) + self.bar.x()
+            right = min(bound, tab.right() - 2) + self.bar.x()
+            if right > left:
+                painter.fillRect(left, 0, right - left, 1, QColor(CANVAS))
 
 
 class WorkspaceTabBar(QTabBar):
     def __init__(self, plus):
         super().__init__()
         self.plus = plus
+        self.setObjectName("workspaceTabBar")
 
     def tabLayoutChange(self):
         super().tabLayoutChange()
@@ -46,6 +70,7 @@ class WorkspaceTabs:
         self.plus.setToolTip("Создать вкладку")
         self.plus.clicked.connect(lambda: self.new_tab())
         self.bar = WorkspaceTabBar(self.plus)
+        self.line = WorkspaceTabLine(self.bar)
         self.bar.setExpanding(False)
         self.bar.setUsesScrollButtons(True)
         self.bar.setDrawBase(False)

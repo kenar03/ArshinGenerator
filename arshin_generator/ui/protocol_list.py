@@ -1,11 +1,29 @@
-from PySide6.QtCore import QEvent, Qt, Signal
+from PySide6.QtCore import QEvent, Qt, Signal, QSize
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QCheckBox, QHeaderView, QStyle, QStyledItemDelegate, QStyleOptionViewItem
 
 from .common import TableModel
 from ..domain import CHECKING, CORRECTION, ERROR, READY, RECHECK, REVIEW, UNSUPPORTED, UNVERIFIED
+from .style import ACCENT, ERROR_TEXT, MUTED, PDF_ACCENT, WARNING
+
+STATUS_COLORS = {READY: PDF_ACCENT, CORRECTION: ERROR_TEXT, ERROR: ERROR_TEXT, UNSUPPORTED: ERROR_TEXT,
+                 REVIEW: WARNING, RECHECK: WARNING, CHECKING: ACCENT, UNVERIFIED: MUTED}
+
+
+def status_icon(color):
+    pixmap = QPixmap(18, 18)
+    pixmap.setDevicePixelRatio(2)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(color))
+    painter.drawEllipse(1, 1, 7, 7)
+    painter.end()
+    return QIcon(pixmap)
 
 ALIGNMENTS = (Qt.AlignmentFlag.AlignHCenter, Qt.AlignmentFlag.AlignLeft, Qt.AlignmentFlag.AlignLeft,
-              Qt.AlignmentFlag.AlignHCenter, Qt.AlignmentFlag.AlignHCenter)
+              Qt.AlignmentFlag.AlignHCenter, Qt.AlignmentFlag.AlignLeft)
 STATUS_FILTERS = {
     "": ("Все протоколы", ()),
     "ready": ("Готовые", (READY,)),
@@ -21,6 +39,7 @@ class ProtocolTableModel(TableModel):
     def __init__(self, headers, parent=None):
         super().__init__(headers, parent)
         self.marked_paths = set()
+        self.status_icons = {state: status_icon(color) for state, color in STATUS_COLORS.items()}
 
     def update(self, rows):
         paths = [protocol.path for protocol, _ in rows]
@@ -47,7 +66,10 @@ class ProtocolTableModel(TableModel):
                 return (Qt.CheckState.Checked if self.rows[index.row()][0].path in self.marked_paths
                         else Qt.CheckState.Unchecked)
             return None
+        if index.isValid() and index.column() == 4 and role == Qt.ItemDataRole.DecorationRole:
+            return self.status_icons.get(self.rows[index.row()][1][4])
         return super().data(index, role)
+
 
     def headerData(self, section, orientation, role):
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.TextAlignmentRole:
@@ -92,6 +114,14 @@ class ProtocolTableModel(TableModel):
 
     def visible_marks(self):
         return {protocol.path for protocol, _ in self.rows if protocol.path in self.marked_paths}
+
+
+class ProtocolStatusDelegate(QStyledItemDelegate):
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        option.decorationSize = QSize(9, 9)
+        option.decorationPosition = QStyleOptionViewItem.Position.Left
+        option.displayAlignment = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
 
 
 class SelectAllCheckBox(QCheckBox):

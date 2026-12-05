@@ -118,6 +118,14 @@ QTabBar::tab {{
 QTabBar::tab:hover {{ color: {INK}; background: {HOVER}; }}
 QTabBar::tab:selected {{ color: {INK}; background: {SELECTION}; font-weight: 600; }}
 QTabBar::tab:focus {{ border-color: {FOCUS}; }}
+QTabBar#workspaceTabBar::tab {{
+    background: {HEADER}; border: 1px solid {BORDER};
+    border-top-left-radius: 6px; border-top-right-radius: 6px;
+    border-bottom-left-radius: 0; border-bottom-right-radius: 0;
+}}
+QTabBar#workspaceTabBar::tab:hover {{ background: {HOVER}; }}
+QTabBar#workspaceTabBar::tab:selected {{ background: {CANVAS}; border-bottom-color: {CANVAS}; }}
+QTabBar#workspaceTabBar::tab:focus {{ border-top-color: {FOCUS}; }}
 QTabWidget::pane {{ border: 0; top: -1px; }}
 QSplitter::handle {{ background: {HEADER}; margin: 3px 1px; }}
 

@@ -35,10 +35,9 @@ def location(datum):
     if not datum or not datum.source:
         return ""
     sheet, _, cell = datum.source.partition("!")
-    if sheet and re.fullmatch(r"[A-Z]+[0-9]+(?::[A-Z]+[0-9]+)?", cell):
-        what = "ячейки" if ":" in cell else "ячейку"
-        return f" Проверьте лист «{sheet}», {what} {cell}."
-    return f" Проверьте Excel ({datum.source})."
+    if sheet and re.fullmatch(r"[A-Z]+[0-9]+", cell):
+        return f" Проверьте лист «{sheet}», ячейку {cell}."
+    return ""
 
 
 def registry_inputs(protocol):
@@ -176,13 +175,17 @@ def _prepare(protocol, laboratory, confirmations):
     if not iso_date(field("verification_date").value):
         issue("verification_date", "Укажите корректную дату поверки.")
     if field("verification_type").value not in {"1", "2"}:
-        issue("verification_type", "Укажите вид поверки.")
+        issue("verification_type", "Укажите первичную или периодическую поверку." if field("verification_type").raw
+              else "Не указан вид поверки.")
     if protocol.modification_issue:
         issues.append(protocol.modification_issue)
     elif valid_number and not field("modification").value:
         issue("modification", "Не удалось определить модификацию по данным протокола.")
     if not field("owner").value:
-        issue("owner", "Укажите фактического владельца СИ.")
+        owner = field("owner")
+        sheet, _, cell = owner.source.partition("!")
+        hint = f" ({sheet}, {cell})" if re.fullmatch(r"[A-Z]+[0-9]+", cell) else ""
+        issues.append(f"Не указан владелец СИ{hint}.")
     if not field("method").value:
         issue("method", "Не указана методика поверки.")
     try:
@@ -196,7 +199,7 @@ def _prepare(protocol, laboratory, confirmations):
         issues.append("Укажите в настройках, используются ли результаты калибровки.")
     if not protocol.equipment:
         if field("equipment_list").source.startswith("Оборудование!"):
-            issues.append(f"Отметьте используемые средства поверки знаком «+» в {field('equipment_list').source}.")
+            issues.append("Не выбраны средства поверки. Отметьте их знаком «+» на листе «Оборудование».")
         else:
             issue("equipment_list", "В протоколе не указаны средства поверки.")
     for item in protocol.equipment:
@@ -210,9 +213,9 @@ def _prepare(protocol, laboratory, confirmations):
     }.items():
         value = str(field(key).value or "")
         if len(value) > limit:
-            issue(key, f"Поле «{LABELS[key]}» превышает {limit} символов по XSD.")
+            issue(key, f"Сократите поле «{LABELS[key]}» до {limit} символов.")
         if XML_FORBIDDEN.search(value):
-            issue(key, f"Поле «{LABELS[key]}» содержит символы, недопустимые в XML.")
+            issue(key, f"Удалите недопустимые символы из поля «{LABELS[key]}».")
     return fields, issues
 
 
@@ -220,7 +223,8 @@ def empty_protocol_issues(protocol, laboratory, confirmations):
     if protocol.error:
         return (protocol.error,)
     _, issues = _prepare(protocol, laboratory, confirmations)
-    return tuple(dict.fromkeys([*issues, "Нет сохранённых групп измерений. " + protocol.measurement_hint]))
+    hint = protocol.measurement_hint or "Проверьте и сохраните книгу в Excel."
+    return tuple(dict.fromkeys([*issues, f"Нет результатов измерений. {hint}"]))
 
 
 def valid_sticker(value) -> bool:
@@ -247,7 +251,7 @@ def check(protocols: list[Protocol], confirmations: dict, registry: list[Registr
         repeated = duplicate_serials(protocol.instruments)
         if repeated and "Повтор заводского номера" not in protocol.serial_issue:
             numbers = ", ".join(repeated[:8]) + (f" и ещё {len(repeated) - 8}" if len(repeated) > 8 else "")
-            issues.append(f"Повтор заводского номера в одном протоколе: {numbers}. Проверьте Таблицы!B19 и лист «Данные».")
+            issues.append(f"Повтор заводского номера в одном протоколе: {numbers}. Исправьте список номеров в Excel.")
         when = iso_date(shared.get("verification_date", Datum(None, "")).value)
 
         failing = sum(item.outcome == "fail" for item in protocol.instruments)
@@ -276,13 +280,13 @@ def check(protocols: list[Protocol], confirmations: dict, registry: list[Registr
             ):
                 result.issues.append(INVALID_YEAR + " Проверьте год прибора в просмотре протокола.")
             if instrument.problem:
-                result.issues.append(instrument.problem if "Проверьте" in instrument.problem else
-                                     f"{instrument.problem} Проверьте {instrument.source}.")
+                result.issues.append(instrument.problem)
             elif not instrument.outcome:
-                result.issues.append("Не завершены измерения. " + protocol.measurement_hint)
+                hint = protocol.measurement_hint or "Проверьте и сохраните книгу в Excel."
+                result.issues.append(f"Не завершены измерения. {hint}")
                 result.incomplete_measurements = True
             if not instrument.serial:
-                result.issues.append(f"Не найден заводской номер. Проверьте {instrument.source}.")
+                result.issues.append("Не найден заводской номер. Проверьте список номеров в Excel.")
             _check_fields(result, failing)
             batch.append(result)
 

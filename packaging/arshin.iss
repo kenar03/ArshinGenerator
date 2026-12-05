@@ -5,7 +5,7 @@
   #error OutputPath must point to the release directory
 #endif
 #ifndef AppVersion
-  #define AppVersion "3.0.0"
+  #define AppVersion "3.1.0"
 #endif
 
 [Setup]

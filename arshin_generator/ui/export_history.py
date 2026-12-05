@@ -17,6 +17,7 @@ from ..validation import LABELS
 from .common import TableModel, button, display, export_time, fit_window, label, message, selected, table
 from .file_tasks import FileTask
 from .pages import Page, PageStack, on_enter
+from .window_preferences import AdaptiveColumns
 
 PAGE_SIZE = 100
 UNKNOWN_MODE = "Режим не указан"
@@ -145,8 +146,10 @@ class HistoryPage(Page):
 
         self.table, self.model = table(
             ("Дата и время", "Протоколов", "Приборов", "XML", "Режим", "Папка сохранения"),
-            (147, 100, 90, 51, 128), model_class=HistoryModel,
+            (147, 100, 90, 51, 128, 180), model_class=HistoryModel,
         )
+        self.table.horizontalHeader().setStretchLastSection(False)
+        self.columns = AdaptiveColumns(self.table, storage, flexible=(5, 0), setting="history_column_widths", first=0)
         layout.addWidget(self.table, 1)
         self.page_notice = label("")
         layout.addWidget(self.page_notice)
@@ -294,6 +297,7 @@ class HistoryPage(Page):
         self.xml_btn.setEnabled(bool(row and folder_path(row) and xml_names(row["files"])))
 
     def shutdown(self):
+        self.columns.save()
         self.closed = True
         self.timer.stop()
         if self.task is not None:

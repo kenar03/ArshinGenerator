@@ -1,14 +1,16 @@
 from collections import Counter
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QMessageBox, QProgressBar, QWidget
+from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QMessageBox, QWidget
 
-from ..pdf_export import check_folder, create_pdfs, plan_pdf
+from ..pdf_export import PdfResult, check_folder, create_pdfs, plan_pdf
 from ..readers import EXTENSIONS
 from .common import apply_dialog_icon, button, label, message
+from .operation_progress import OperationProgress
 from .split_button import SplitButton
 
 
@@ -22,7 +24,11 @@ class PdfThread(QThread):
         self.replace = replace
 
     def run(self):
-        results = create_pdfs(self.jobs, replace_existing=self.replace, progress=self.progress.emit)
+        try:
+            results = create_pdfs(self.jobs, replace_existing=self.replace, progress=self.progress.emit)
+        except Exception:
+            logging.exception("Ошибка создания PDF")
+            results = [PdfResult(job.source, "error", "Не удалось создать PDF.") for job in self.jobs]
         self.completed.emit(results)
 
 
@@ -50,14 +56,10 @@ class PdfControls(QObject):
         self.footer = QWidget()
         row = QHBoxLayout(self.footer)
         row.setContentsMargins(0, 0, 0, 0)
-        self.status = label("")
-        row.addWidget(self.status, 1)
-        self.progress = QProgressBar()
-        self.progress.setFixedWidth(110)
-        self.progress.setTextVisible(False)
-        self.progress.setAccessibleName("Выполнение экспорта PDF")
-        row.addWidget(self.progress)
-        self.details = button("Замечания…", self.show_details)
+        self.result_label = label("")
+        row.addWidget(self.result_label, 1)
+        self.indicator = OperationProgress()
+        self.details = button("Замечания PDF…", self.show_details)
         self.open = button("Открыть папку", self.open_folder)
         row.addWidget(self.details)
         row.addWidget(self.open)
@@ -129,15 +131,26 @@ class PdfControls(QObject):
     def batch(self):
         return self.batches.get(self.window.workspace.id)
 
+    @property
+    def status(self):
+        return self.indicator.status if self.thread is not None else self.result_label
+
     def update_actions(self):
         self.action.setEnabled(bool(self.window.protocols) and not self.busy)
         self.arrow.setEnabled(not self.busy)
 
     def show_workspace(self, workspace_id):
+        workspace = self.window.tabs.workspaces[workspace_id]
         batch = self.batches.get(workspace_id)
-        self.footer.setVisible(batch is not None)
-        if batch is not None:
-            self.display_results(batch.results)
+        text = workspace.output_result or (self.result_text(batch.results) if batch is not None else "")
+        saved = workspace.saved_output
+        if saved and saved[1] != text:
+            text = f"{text}\nПоследнее сохранение — {saved[1]}"
+        self.result_label.setText(text)
+        self.open.setVisible(saved is not None)
+        self.open.setToolTip(str(saved[0]) if saved else "")
+        self.details.setVisible(bool(batch and any(item.status != "created" for item in batch.results)))
+        self.footer.setVisible(bool(text))
         self.update_actions()
 
     def start(self, paths=None):
@@ -172,50 +185,52 @@ class PdfControls(QObject):
             confirm_text="Запомнить папку", cancel_text="Только сейчас",
         ):
             self.window.storage.set_setting("pdf_folder", str(folder))
-        self.batches[workspace.id] = BatchResult(folder, [])
-        self.details.hide()
-        self.open.hide()
-        self.progress.setRange(0, len(jobs))
-        self.progress.setValue(0)
-        self.progress.show()
-        self.footer.show()
-        self.status.setText("Подготавливаем экспорт PDF…")
+        self.indicator.update_progress("Создание PDF", 0, len(jobs))
         self.update_actions()
         self.thread = PdfThread(self, jobs, replace)
         self.thread.workspace_id = workspace.id
+        self.thread.folder = folder
         self.thread.progress.connect(self.show_progress)
         self.thread.completed.connect(self.record_results)
         self.thread.finished.connect(self.finished)
         self.thread.start()
 
     def show_progress(self, source, index, total):
-        self.status.setText(f"Создаётся PDF: {source.name} ({index} из {total})")
-        self.progress.setValue(index - 1)
+        self.indicator.update_progress("Создание PDF", index - 1, total)
+        self.indicator.status.setToolTip(source.name)
 
     def record_results(self, results):
-        self.batches[self.thread.workspace_id].results = results
+        self.batches[self.thread.workspace_id] = BatchResult(self.thread.folder, results)
 
     def finished(self):
         assert self.thread.workspace_id == self.window.workspace.id
         self.thread.deleteLater()
         self.thread = None
-        self.show_workspace(self.window.workspace.id)
+        self.indicator.hide()
+        workspace = self.window.workspace
+        batch = self.batch
+        workspace.output_result = self.result_text(batch.results)
+        if any(item.status == "created" for item in batch.results):
+            workspace.saved_output = batch.folder, workspace.output_result
+        self.show_workspace(workspace.id)
         self.window.tabs.update_controls()
 
-    def display_results(self, results):
+    @staticmethod
+    def result_text(results):
         counts = Counter(item.status for item in results)
-        self.status.setText(f"Создано PDF: {counts['created']} · Пропущено: {counts['skipped']} · Ошибок: {counts['error']}")
-        self.progress.hide()
-        self.details.setVisible(bool(counts["error"] or counts["skipped"]))
-        self.open.show()
+        return f"Создано PDF: {counts['created']} · Пропущено: {counts['skipped']} · Ошибок: {counts['error']}"
 
     def show_details(self):
         notes = [f"{item.source.name} — {item.detail}" for item in self.batch.results if item.detail]
-        text = "\n".join(notes[:12])
-        if len(notes) > 12:
-            text += f"\nОстальные замечания ({len(notes) - 12}) указаны в журнале."
-        message(self.window, "Результаты создания PDF", text, error=any(item.status == "error" for item in self.batch.results))
+        self.window.show_operation_details("Результаты создания PDF", "\n".join(notes))
 
     def open_folder(self):
-        if self.batch and not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.batch.folder))):
-            message(self.window, "Папка для PDF", "Не удалось открыть папку с результатами.", error=True)
+        if saved := self.window.workspace.saved_output:
+            folder, _ = saved
+            try:
+                exists = folder.is_dir()
+            except OSError:
+                exists = False
+            if not exists or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+                message(self.window, "Папка с результатами", "Не удалось открыть папку. Проверьте путь и права доступа.",
+                        error=True)

@@ -3,6 +3,8 @@
     [switch] $CheckConnection,
     [switch] $TestPdf,
     [string] $UpgradeFrom = '',
+    [string] $Sample = '',
+    [string[]] $PdfSamples = @(),
     [string] $Python = 'python'
 )
 $ErrorActionPreference = 'Stop'
@@ -11,14 +13,29 @@ $root = Split-Path $PSScriptRoot
 $release = Join-Path $root 'release'
 $qa = Join-Path $root ('build\qa-' + [guid]::NewGuid().ToString('N').Substring(0,8))
 New-Item -ItemType Directory -Force -Path $qa | Out-Null
-$sample = (Get-Item -LiteralPath (Join-Path $root 'Файлы для задания\П-Т1-з2-1260-26.xlsm')).FullName
-function Get-WorkbookHash {
-    $stream = [IO.File]::Open($sample, [IO.FileMode]::Open, [IO.FileAccess]::Read,
+if (-not $Sample) {
+    if ($TestPdf -and -not $PdfSamples) { throw 'Set -PdfSamples to one or more printable control workbooks.' }
+    $Sample = Join-Path $qa 'Контрольный.xlsx'
+    Push-Location $root
+    try {
+        & $Python -X utf8 -c 'from pathlib import Path; import sys; from tests.test_workflow import control_protocol; control_protocol(Path(sys.argv[1]))' $Sample
+        if ($LASTEXITCODE -ne 0) { throw 'Could not generate the synthetic workbook.' }
+    }
+    finally { Pop-Location }
+}
+$sample = (Get-Item -LiteralPath $Sample).FullName
+if ($TestPdf) {
+    if (-not $PdfSamples) { $PdfSamples = @($sample) }
+    $PdfSamples = @($PdfSamples | ForEach-Object { (Get-Item -LiteralPath $_).FullName })
+}
+function Get-WorkbookHash($file) {
+    $stream = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Read,
         ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
     try { (Get-FileHash -InputStream $stream).Hash }
     finally { $stream.Dispose() }
 }
-$baseHash = Get-WorkbookHash
+$baseHashes = @{}
+foreach ($file in @($sample) + $PdfSamples) { $baseHashes[$file] = Get-WorkbookHash $file }
 
 function Test-Guide($folder) {
     $guide = Join-Path $folder 'Инструкция.txt'
@@ -37,8 +54,9 @@ function Test-Executable($exe, $report, [switch] $ImportSample, [switch] $Legacy
         $pdfFolder = Join-Path $qa 'PDF'
         New-Item -ItemType Directory -Force -Path $pdfFolder | Out-Null
         $args += @('--smoke-pdf', ('"' + $pdfFolder + '"'))
+        foreach ($file in $PdfSamples) { $args += ('"' + $file + '"') }
     }
-    if ($ImportSample -or $ExportPdf) { $args += ('"' + $sample + '"') }
+    if ($ImportSample) { $args += ('"' + $sample + '"') }
     $oldPath = $env:PATH
     $oldPythonPath = $env:PYTHONPATH
     $oldPythonHome = $env:PYTHONHOME
@@ -54,10 +72,13 @@ function Test-Executable($exe, $report, [switch] $ImportSample, [switch] $Legacy
         if (-not (Test-Path -LiteralPath $report)) { throw "Missing application report, exit $($process.ExitCode)" }
         $check = Get-Content -Raw -Encoding utf8 -LiteralPath $report | ConvertFrom-Json
         if ($ExportPdf) {
-            $pdf = Join-Path $pdfFolder (([IO.Path]::GetFileNameWithoutExtension($sample)) + '.pdf')
-            if ($process.ExitCode -ne 0 -or $check.results[0].status -ne 'created' -or
-                (Get-Item -LiteralPath $pdf).Length -le 0) {
+            if ($process.ExitCode -ne 0 -or $check.results.Count -ne $PdfSamples.Count -or
+                ($check.results | Where-Object { $_.status -ne 'created' })) {
                 throw "Packaged Excel PDF check failed. See $report."
+            }
+            foreach ($file in $PdfSamples) {
+                $pdf = Join-Path $pdfFolder (([IO.Path]::GetFileNameWithoutExtension($file)) + '.pdf')
+                if ((Get-Item -LiteralPath $pdf).Length -le 0) { throw "PDF is empty: $pdf" }
             }
             return $check
         }
@@ -69,7 +90,7 @@ function Test-Executable($exe, $report, [switch] $ImportSample, [switch] $Legacy
             throw 'The packaged Qt window icon is missing or incomplete.'
         }
         if ($Legacy) {
-            if ($check.version -ne '2.1.0') { throw 'The upgrade baseline must be 2.1.0.' }
+            if ($check.version -ne '2.1.0') { throw 'The legacy upgrade baseline must be 2.1.0.' }
         }
         else {
             $metadata = (Get-Item -LiteralPath $exe).VersionInfo
@@ -167,13 +188,19 @@ else {
     try {
         $env:LOCALAPPDATA = $appDataRoot
         if ($UpgradeFrom) {
-            Install-TestPackage (Get-Item -LiteralPath $UpgradeFrom).FullName 'install-2.1.0.log' -SelectDesktop
-            if (-not (Test-Path -LiteralPath $legacyMenu) -or -not (Test-Path -LiteralPath $legacyDesktop)) {
+            $baseline = Get-Item -LiteralPath $UpgradeFrom
+            $baselineVersion = $baseline.VersionInfo.FileVersion
+            if ($baselineVersion -notin '2.1.0','3.0.0') { throw 'Use an installer for 2.1.0 or 3.0.0.' }
+            $isLegacy = $baselineVersion -eq '2.1.0'
+            Install-TestPackage $baseline.FullName 'install-baseline.log' -SelectDesktop
+            if ($isLegacy -and (-not (Test-Path -LiteralPath $legacyMenu) -or -not (Test-Path -LiteralPath $legacyDesktop))) {
                 throw 'The previous installer did not make both original shortcuts.'
             }
-            $initial = Test-Executable $legacyExe (Join-Path $qa 'installed-2.1.0.json') -ImportSample -Legacy
+            $baselineExe = if ($isLegacy) { $legacyExe } else { $exe }
+            $initial = Test-Executable $baselineExe (Join-Path $qa 'installed-baseline.json') -ImportSample -Legacy:$isLegacy
+            if ($initial.version -ne $baselineVersion) { throw 'Unexpected baseline application version.' }
             if ($initial.data -ne (Split-Path $database)) { throw 'Unexpected legacy data path.' }
-            & $Python -X utf8 (Join-Path $PSScriptRoot 'seed-upgrade.py') $database $qa
+            & $Python -X utf8 (Join-Path $PSScriptRoot 'seed-upgrade.py') $database $qa $baselineVersion
             if ($LASTEXITCODE -ne 0) { throw 'Could not seed the isolated legacy database.' }
             $legacyDbHash = (Get-FileHash -LiteralPath $database).Hash
             $legacyXml = Join-Path $qa 'Контрольный XML.xml'
@@ -182,10 +209,10 @@ else {
             if ((Get-FileHash -LiteralPath $database).Hash -ne $legacyDbHash) {
                 throw 'The update changed the existing database.'
             }
-            if ((Get-FileHash -LiteralPath $legacyExe).Hash -ne (Get-FileHash -LiteralPath $exe).Hash) {
+            if ($isLegacy -and ((Get-FileHash -LiteralPath $legacyExe).Hash -ne (Get-FileHash -LiteralPath $exe).Hash)) {
                 throw 'The legacy executable path did not receive the new application.'
             }
-            $before = Test-Executable $legacyExe (Join-Path $qa 'upgraded-legacy-path.json')
+            $before = Test-Executable $baselineExe (Join-Path $qa 'upgraded.json')
             if ($before.previous -ne '1' -or $before.output_folder -ne $qa -or $before.xml_automatic) {
                 throw 'The upgraded app lost legacy settings or changed the default save mode.'
             }
@@ -267,9 +294,11 @@ else {
     }
     $result.installer = @{ started = $true; per_user = $true; start_menu = $true; desktop_opt_in = $true; icons = $true;
                            settings_restored = $true; uninstall = $true; retained_data = $true; sample_results = 25;
-                           upgraded_from_2_1_0 = [bool]$UpgradeFrom }
+                           upgraded_from = $baselineVersion }
 }
 
-$result.excel_unchanged = $baseHash -eq (Get-WorkbookHash)
-if (-not $result.excel_unchanged) { throw 'Source workbook changed.' }
+foreach ($file in $baseHashes.Keys) {
+    if ($baseHashes[$file] -ne (Get-WorkbookHash $file)) { throw "Source workbook changed: $file" }
+}
+$result.excel_unchanged = $true
 $result | ConvertTo-Json -Depth 4

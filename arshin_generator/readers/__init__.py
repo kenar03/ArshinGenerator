@@ -8,7 +8,7 @@ from openpyxl import Workbook, load_workbook
 
 from ..domain import Protocol
 from ..source_files import CHANGED, MAX_SOURCE_BYTES, UNAVAILABLE, SourceChanged, absolute_path, path_stamp, stable_source
-from . import rtd
+from . import rtd, rtd_v2, tpp
 
 EXTENSIONS = {".xlsx", ".xlsm", ".xltm", ".xltx"}
 
@@ -22,7 +22,7 @@ class ProtocolReader(ReaderContract):
     def read(self, book: Workbook, protocol: Protocol) -> None: ...
 
 
-READERS: tuple[ProtocolReader, ...] = (rtd,)
+READERS: tuple[ProtocolReader, ...] = (rtd, rtd_v2, tpp)
 
 
 def matching_readers(book):

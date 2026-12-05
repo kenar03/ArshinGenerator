@@ -61,6 +61,7 @@ class Instrument:
     elements: tuple[ElementReading, ...] = ()
     problem: str = ""
     outcome: str = ""
+    problem_kind: str = ""
 
 
 def duplicate_serials(instruments) -> tuple[str, ...]:
@@ -94,6 +95,7 @@ class Protocol:
     source_stamp: FileStamp | None = None
     source_problem: str | None = None
     restore_pending: bool = False
+    preserve_serials: bool = False
 
 
 @dataclass(frozen=True)

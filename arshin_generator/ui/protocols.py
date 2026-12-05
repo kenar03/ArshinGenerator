@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QComboBox, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLineEdit, QScrollArea, QSizePolicy,
-    QVBoxLayout, QWidget,
+    QSizePolicy, QStyle, QStyleOptionToolButton, QStylePainter, QToolButton, QVBoxLayout, QWidget,
 )
 from shiboken6 import isValid
 
@@ -19,9 +19,41 @@ from .common import button, display, fit_window, label, message, table
 from .dialogs import TAGS, field_text
 from .file_tasks import FileTask
 from .pages import Page
+from .style import BORDER, FOCUS, HOVER, SELECTION
 
 SERIES_NUMBER = re.compile(r"([0-9]+)([A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9]*)?")
 SERIAL_PREVIEW_COUNT = 3
+
+
+class SectionHeader(QToolButton):
+    def __init__(self, title):
+        super().__init__()
+        self.setObjectName("protocolSectionHeader")
+        self.setText(title)
+        self.setCheckable(True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.setStyleSheet(f"""
+            QToolButton#protocolSectionHeader {{
+                background: transparent; border: 0; border-top: 1px solid {BORDER};
+                border-radius: 0; padding: 2px 6px; min-height: 0;
+            }}
+            QToolButton#protocolSectionHeader:hover {{ background: {HOVER}; }}
+            QToolButton#protocolSectionHeader:pressed {{ background: {SELECTION}; }}
+            QToolButton#protocolSectionHeader:focus {{ border-top-color: {FOCUS}; }}
+        """)
+
+    def paintEvent(self, event):
+        option = QStyleOptionToolButton()
+        self.initStyleOption(option)
+        background = QStyleOptionToolButton(option)
+        background.text = ""
+        background.features &= ~QStyleOptionToolButton.ToolButtonFeature.Arrow
+        painter = QStylePainter(self)
+        painter.drawComplexControl(QStyle.ComplexControl.CC_ToolButton, background)
+        # Стандартная подпись со стрелкой центрируется внутри выделенной ей области.
+        option.rect.setWidth(min(option.rect.width(), self.sizeHint().width()))
+        painter.drawControl(QStyle.ControlElement.CE_ToolButtonLabel, option)
 
 
 def display_day(value):
@@ -37,6 +69,21 @@ def examples(serials, limit=4):
 
 def serial_text(instrument):
     return instrument.serial or (instrument.raw if instrument.elements else "")
+
+
+def instrument_status(record):
+    instrument = record.instrument
+    if instrument.problem_kind == "conclusion":
+        return "Проверьте заключение"
+    if instrument.outcome == "pass":
+        return TAGS["applicable"]
+    if instrument.outcome == "fail":
+        return TAGS["inapplicable"]
+    if instrument.problem_kind == "invalid" or instrument.problem and not instrument.problem_kind:
+        return "Некорректные результаты измерений"
+    if instrument.problem_kind == "incomplete" or record.incomplete_measurements and instrument.elements:
+        return "Не завершены измерения"
+    return "Сведения ещё не прочитаны"
 
 
 def serial_summary(serials):
@@ -124,6 +171,7 @@ class ProtocolPage(Page):
         self.setMinimumWidth(min(510, self.screen().availableGeometry().width() - 24))
         fit_window(self, 835, 600)
         self.protocol = None
+        self.expanded_sections = {}
         self.serial_toggle = None
         self.year_selector = self.year_input = None
         layout = QVBoxLayout(self)
@@ -214,6 +262,7 @@ class ProtocolPage(Page):
                 if not protocol.error:
                     box.addWidget(label("Ниже показаны данные предыдущего чтения файла."))
             elif protocol.restore_pending:
+                box.addWidget(label(state))
                 box.addWidget(label("Показаны предварительные сведения из сохранённой сессии."))
             elif self.window.workspace is self.workspace and self.window.busy:
                 box.addWidget(label("Проверяем сведения…"))
@@ -223,6 +272,8 @@ class ProtocolPage(Page):
                 box.addWidget(label(state))
                 box.addWidget(label("Проверьте связь с ФИФ ОЕИ и нажмите «Перепроверить»." if state == UNVERIFIED
                                     else "Сведения ФИФ ОЕИ будут проверены перед выгрузкой."))
+            else:
+                box.addWidget(label(state))
             self.show_issues(box, protocol)
             if not protocol.error and not protocol.restore_pending:
                 values = [result_values(record) for record in self.records]
@@ -267,7 +318,7 @@ class ProtocolPage(Page):
             headers += (TAGS["stickerNum"],)
         rows = []
         for record, value in zip(self.records, values):
-            outcome = TAGS["applicable"] if "signPass" in value else TAGS["inapplicable"] if "reasons" in value else ""
+            outcome = instrument_status(record)
             row = (value["manufactureNum"], value.get("manufactureYear"), outcome)
             if sticker_column:
                 row += (value.get("stickerNum"),)
@@ -296,8 +347,28 @@ class ProtocolPage(Page):
             toggle.toggled.connect(show_all)
         self.show_year_editor(box, protocol, target, draft)
 
+    def section(self, parent, title, key):
+        state_key = self.protocol.path, key
+        header = SectionHeader(title)
+        parent.addWidget(header)
+        body = QWidget()
+        box = QVBoxLayout(body)
+        box.setContentsMargins(0, 0, 0, 0)
+        parent.addWidget(body)
+
+        def display(expanded):
+            self.expanded_sections[state_key] = expanded
+            header.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
+            body.setVisible(expanded)
+
+        expanded = self.expanded_sections.get(state_key, True)
+        header.setChecked(expanded)
+        display(expanded)
+        header.toggled.connect(display)
+        return box
+
     def show_verification(self, box, values):
-        box.addWidget(section_label("Сведения о поверке"))
+        box = self.section(box, "Сведения о поверке", "verification")
         fields = values[0]
         show_fields(box, ((TAGS[tag], display_day(fields[tag]) if tag == "vrfDate" else field_text(tag, fields[tag]))
                           for tag in ("signCipher", "miOwner", "vrfDate", "docTitle", "type", "calibration", "metrologist")
@@ -318,7 +389,7 @@ class ProtocolPage(Page):
         assessment = self.workspace.registry_assessments[id(protocol)]
         resolutions = assessment.resolutions
         checked = sum(bool(resolutions.get(item)) for item in protocol.equipment)
-        box.addWidget(section_label(f"Средства поверки: проверено {checked} из {len(protocol.equipment)}"))
+        box = self.section(box, f"Средства поверки: проверено {checked} из {len(protocol.equipment)}", "equipment")
         grouped = {}
         for item in protocol.equipment:
             if entries := resolutions.get(item):
@@ -350,10 +421,12 @@ class ProtocolPage(Page):
         has_conditions = any(values.get(tag) for tag in condition_tags)
         if not has_conditions and not any(tag in values for tag in other_tags):
             return
-        box.addWidget(section_label("Прочие сведения"))
         if has_conditions:
-            box.addWidget(label(TAGS["conditions"]))
-            show_fields(box, ((TAGS[tag], values.get(tag)) for tag in condition_tags))
+            conditions = self.section(box, TAGS["conditions"], "conditions")
+            show_fields(conditions, ((TAGS[tag], values.get(tag)) for tag in condition_tags))
+        if not any(tag in values for tag in other_tags):
+            return
+        box = self.section(box, "Прочие сведения", "other")
         show_fields(box, ((TAGS["structure"], values.get("structure")),
                           (TAGS["brief_procedure"], True if "characteristics" in values else None),
                           (TAGS["characteristics"], values.get("characteristics")),
@@ -425,31 +498,23 @@ class ProtocolPage(Page):
     def show_issues(self, box, protocol):
         issues = dict.fromkeys(issue for record in self.records for issue in record.shared_issues)
         group = {}
-        incomplete = []
         for record in self.records:
-            if record.incomplete_measurements:
-                incomplete.append(serial_text(record.instrument))
             for issue in record.issues:
-                if record.incomplete_measurements and issue.startswith("Не завершены измерения."):
+                if issue in issues:
                     continue
                 title, _, hint = issue.partition(" Проверьте ")
-                group.setdefault(title, {}).setdefault(hint, []).append(serial_text(record.instrument))
-        if incomplete:
-            serials = examples(incomplete)
-            hint = f" ({serials})" if serials else ""
-            issues[f"Приборов с незавершёнными измерениями: {len(incomplete)}{hint}. {protocol.measurement_hint}"] = None
-        for title, locations in group.items():
-            serials = [serial for names in locations.values() for serial in names]
-            names = examples(serials)
-            detail = f" · {names}" if names else ""
-            hints = []
-            for location, affected in locations.items():
-                if not location:
-                    continue
-                affected_names = examples(affected) if len(locations) > 1 else ""
-                prefix = f"Для № {affected_names} проверьте" if affected_names else "Проверьте"
-                hints.append(f"{prefix} {location.rstrip('.')}.")
-            issues[" ".join((f"{title.rstrip('.')}{detail}.", *hints))] = None
+                affected, hints = group.setdefault(title, ({}, set()))
+                affected[id(record.instrument)] = serial_text(record.instrument)
+                hints.add(hint)
+        for title, (affected, hints) in group.items():
+            names = examples(list(dict.fromkeys(filter(None, affected.values()))))
+            detail = f" ({names})" if names else ""
+            summary = f"{title.rstrip('.')}: {len(affected)} СИ{detail}."
+            if len(hints) == 1 and (hint := next(iter(hints))):
+                summary += f" Проверьте {hint}"
+            elif any(hints):
+                summary += " Проверьте данные этих приборов в Excel."
+            issues[summary] = None
         if not self.records:
             issues.update(dict.fromkeys(self.workspace.source_issues.get(id(protocol), ())))
         box.addWidget(section_label("Проверка протокола Excel"))
@@ -457,6 +522,8 @@ class ProtocolPage(Page):
         if protocol.notices:
             box.addWidget(label("\n".join(dict.fromkeys(protocol.notices))))
         assessment = self.workspace.registry_assessments[id(protocol)]
-        registry = (*assessment.issues, *assessment.notices)
+        registry = dict.fromkeys((*assessment.issues, *assessment.notices))
+        registry.pop("Средства поверки не проверены: в протоколе нет перечня.", None)
+        status = "Проверка ФИФ ОЕИ не завершена." if assessment.pending else "Сведения ФИФ ОЕИ подтверждены."
         box.addWidget(section_label("Проверка ФИФ ОЕИ"))
-        box.addWidget(label("\n".join(f"• {issue}" for issue in registry) or "Сведения ФИФ ОЕИ подтверждены."))
+        box.addWidget(label("\n".join(f"• {issue}" for issue in registry) or status))
