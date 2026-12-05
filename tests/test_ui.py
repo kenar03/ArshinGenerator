@@ -39,7 +39,7 @@ from arshin_generator.ui.style import apply_theme
 from arshin_generator.ui.protocols import ProtocolPage, serial_summary
 from arshin_generator.verification import RegistrySession, TypeLookup
 from tests.qt_environment import application
-from tests.test_workflow import INCOMPLETE, SAMPLE, SAMPLE_METHOD, equipment, fixture, sample_copy_with_kind, seed_lab
+from tests.test_workflow import SAMPLE_METHOD, control_protocol, equipment, fixture, seed_lab
 from tests.test_public_registry import FixtureClient, etalon, mieta, registry_http
 
 
@@ -419,7 +419,7 @@ class InterfaceTests(unittest.TestCase):
             path = Path(directory)
             main = self.window(path)
             file = path / "Мой XML.xml"
-            main.import_paths([sample_copy_with_kind(path / "Изолированное испытание.xlsm", "периодической")])
+            main.import_paths([control_protocol(path / "Изолированное испытание.xlsx", kind="периодической")])
             self.wait_for_import(main)
             [protocol] = main.protocols
             main.storage.save_confirmation("protocol", protocol_key(protocol), {
@@ -458,7 +458,7 @@ class InterfaceTests(unittest.TestCase):
             overview.serial_toggle.click()
             self.assertEqual(overview.instrument_model.rowCount(), 3)
             reviewed_equipment = [row[1][2] for model in overview.equipment_models.values() for row in model.rows]
-            self.assertIn("32777.06.2Р.01504903", reviewed_equipment)
+            self.assertIn("90001.06.2Р.00000001", reviewed_equipment)
             overview.close()
 
             with patch.object(main, "choose_xml_path", return_value=file) as dialog, \
@@ -948,12 +948,12 @@ class InterfaceTests(unittest.TestCase):
             dialog.close()
             main.close()
 
-    def test_incomplete_real_workbook_groups_measurements_and_short_settings(self):
+    def test_incomplete_workbook_groups_measurements_and_short_settings(self):
         with TemporaryDirectory() as directory:
             path = Path(directory)
             main = self.window(path)
             seed_lab(main.storage)
-            main.import_paths([INCOMPLETE])
+            main.import_paths([control_protocol(path / "Незавершённый.xlsx", complete=False)])
             self.wait_for_import(main)
             self.verify_protocols(main)
             self.assertFalse(main.can_export)
