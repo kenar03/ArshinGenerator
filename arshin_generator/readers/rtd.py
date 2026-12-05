@@ -8,6 +8,8 @@ from ..dates import expiry_before_anniversary
 from ..domain import Datum, ElementReading, Equipment, Instrument, Protocol
 from ..normalization import DASHES, family_prefix, serial, serial_list
 from ..public_registry import TYPE_NUMBER
+from .equipment import catalog_fields, equipment_item, marked_equipment
+from .named_protocol import condition, matrix as _matrix, sign
 from .rtd_print import prepare_pdf
 
 VERSION = "rtd-v1"
@@ -17,7 +19,6 @@ FAIL = "НЕ СООТВЕТСТВУЕТ"
 DATA_LAST_ROW = 1001
 MEASUREMENT_LAST_ROW = 2034
 MEASUREMENT_COLUMNS = (2, 3, 6, 7, 8, 9)
-EQUIPMENT_CATEGORIES = {"си": "mis", "г/р": "mis", "эталон": "mieta", "фиф": "mieta", "фиф без №": "mieta"}
 
 
 # Confirmed composition of the designation for this type. Registry lookup is independent.
@@ -73,10 +74,6 @@ def _conclusion(text: str) -> str:
     return ""
 
 
-def _matrix(sheet, end: int, columns: int) -> list[tuple]:
-    return [()] + list(sheet.iter_rows(max_row=end, max_col=columns, values_only=True))
-
-
 def _text(value) -> str:
     return "" if value is None else str(value).strip()
 
@@ -88,7 +85,10 @@ def _present(value) -> str:
 
 def matches(book) -> bool:
     required = {"Таблицы", "Отчёт", "Данные", "Списки", "Эталоны", "Оборудование"}
-    if not required.issubset(book.sheetnames):
+    if not required.issubset(book.sheetnames) or (
+        {"Protocol_FormatVersion", "Protocol_SerialInput"} & book.defined_names.keys()
+        or book["Данные"]["AA1"].value == "NAMED_RANGES_V1"
+    ):
         return False
     t = _matrix(book["Таблицы"], 34, 12)
     d = _matrix(book["Данные"], 1, 9)[1]
@@ -106,19 +106,11 @@ def matches(book) -> bool:
 
 
 def _condition(value, unit: str) -> str:
-    text = _present(value)
-    return f"{text.replace('.', ',')} {unit}" if re.fullmatch(r"[+-]?[0-9]+(?:[.,][0-9]+)?", text) else ""
+    return condition(_present(value), unit)
 
 
 def _sign(value) -> bool | None:
-    if type(value) is bool:
-        return value
-    sign = _text(value).casefold()
-    if sign in {"v", "✓", "да"}:
-        return True
-    if sign in {"-", "–", "—", "нет"}:
-        return False
-    return None
+    return sign(value)
 
 
 def _catalog_label(text: str) -> str:
@@ -131,52 +123,11 @@ def _equipment_labels(number, name, factory):
     return ()
 
 
-def _equipment_item(protocol, description, source, fields, category_cells, *, modern=False):
-    local_id, factory, name, kind = fields
-    categories = {"си": "mis", "эталон": "mieta"} if modern else EQUIPMENT_CATEGORIES
-    category = categories.get(kind, "mieta" if not modern and kind.startswith("фиф без") else "")
-    type_number, registration, input_issue = "", "", ""
-    if not category:
-        input_issue = f"Для средства «{name or description}» не указан допустимый тип прибора. Проверьте {category_cells}."
-    elif category == "mis" or TYPE_NUMBER.fullmatch(local_id):
-        type_number = local_id
-    else:
-        registration = local_id
-    if input_issue:
-        protocol.issues.append(input_issue)
-    return Equipment(description, source, local_id, factory, name, category=category, type_number=type_number,
-                     registration=registration, input_issue=input_issue)
-
-
-def _catalog_fields(row):
-    number, name, factory, kind = (_text(value) for value in row[:4])
-    return number, factory, name, " ".join(kind.casefold().split())
-
-
-def _marked_equipment(protocol, catalog):
-    result = []
-    for r, row in enumerate(catalog[2:], 2):
-        if _text(row[5]) != "+":
-            continue
-        fields = _catalog_fields(row)
-        if not any(fields):
-            continue
-        number, factory, name, _ = fields
-        description = f"{number} {name} № {factory}" if number and name and factory else name or number or f"Строка {r}"
-        source = f"Оборудование!A{r}:D{r}"
-        errors = [f"Оборудование!{column}{r}" for column, value in zip("ABCD", row[:4])
-                  if _text(value).startswith("#")]
-        if errors:
-            protocol.issues.append("Ошибка Excel в реквизитах средства поверки. Проверьте " + ", ".join(errors) + ".")
-        result.append(_equipment_item(protocol, description, source, fields, f"Оборудование!D{r}", modern=True))
-    return result
-
-
 def _legacy_equipment(protocol, t, catalog):
     lookup = defaultdict(set)
     labels = defaultdict(set)
     for r, row in enumerate(catalog[2:], 2):
-        fields = _catalog_fields(row)
+        fields = catalog_fields(row)
         entry = (*fields, r)
         if label := _present(row[4]):
             lookup[label].add(entry)
@@ -196,7 +147,7 @@ def _legacy_equipment(protocol, t, catalog):
             catalog_rows = sorted(k for *_, k in matches)
             source += " / " + ", ".join(f"Оборудование!A{k}:E{k}" for k in catalog_rows)
             cells = ", ".join(f"Оборудование!D{k}" for k in catalog_rows)
-            result.append(_equipment_item(protocol, text, source, next(iter(identities)), cells))
+            result.append(equipment_item(protocol, text, source, next(iter(identities)), cells))
         else:
             result.append(Equipment(text, source))
     return result
@@ -313,7 +264,7 @@ def read(book, protocol: Protocol) -> None:
                         _text(t[27][1])[:128], _text(t[27][2])[:128], modification_issue[:300])
     put("modification", modification, "Таблицы!A27:C27", " / ".join(part for part in (model, execution, ex) if part))
     if modern:
-        protocol.equipment = _marked_equipment(protocol, catalog)
+        protocol.equipment = marked_equipment(protocol, catalog)
     else:
         protocol.equipment = _legacy_equipment(protocol, t, catalog)
         for row in range(10, 19):
@@ -354,11 +305,24 @@ def _source_ranges(t, declared):
     return (names, ", ".join(ranges)) if names else None
 
 
-def _instruments(protocol: Protocol, t: list, data: list, points: int) -> None:
+def _instruments(protocol: Protocol, t: list, data: list, points: int, named_serials=None) -> None:
+    named = named_serials is not None
     by_index = defaultdict(list)
     malformed = []
     for r, row in enumerate(data[2:], 2):
-        _, index, part, entry, suffix, padded, combined, _, status = row[:9]
+        block, index, part, entry, suffix, padded, combined, _, status = row[:9]
+        if named and protocol.elements:
+            expected_index, expected_part = divmod(r - 2, protocol.elements)
+            if expected_index < len(named_serials):
+                expected = (r - 1, expected_index, expected_part + 1, named_serials[expected_index])
+                digits = _text(padded)
+                if ((block, index, part, combined) != expected or type(entry) not in (int, float)
+                        or not re.fullmatch(r"[0-9]{1,15}", digits) or entry != int(digits)):
+                    malformed.append(r)
+                    continue
+            elif entry not in ("", None) or combined not in ("", None):
+                malformed.append(r)
+                continue
         if entry in ("", None) and combined in ("", None):
             continue
         if type(index) is not int or type(part) is not int:
@@ -366,7 +330,7 @@ def _instruments(protocol: Protocol, t: list, data: list, points: int) -> None:
             continue
         raw = _text(combined)
         try:
-            number = serial(raw) if isinstance(combined, str) else ""
+            number = (raw if named else serial(raw)) if isinstance(combined, str) else ""
         except ValueError:
             number = ""
         first = 35 + (r - 2) * 2
@@ -402,8 +366,11 @@ def _instruments(protocol: Protocol, t: list, data: list, points: int) -> None:
                 problem = f"Сохранённый результат ЧЭ расходится с допусками. Проверьте {mismatched.source}."
             elif all(e.complete and e.status in {PASS, FAIL} for e in elements):
                 outcome = "fail" if any(e.status == FAIL for e in elements) else "pass"
-        source = ", ".join(item.source.split(", ", 1)[0] for item in elements) + " / Таблицы!B19"
+        source = ", ".join(item.source.split(", ", 1)[0] for item in elements)
+        source += " / Protocol_Serials" if named else " / Таблицы!B19"
         protocol.instruments.append(Instrument(number, parts[0][1], source, elements, problem, outcome))
+    if named:
+        return
     try:
         source = _source_ranges(t, protocol.declared)
         raw_list = _text(t[19][1])

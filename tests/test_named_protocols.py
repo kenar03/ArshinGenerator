@@ -1,0 +1,342 @@
+from datetime import date
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock
+
+from openpyxl import Workbook
+from openpyxl.workbook.defined_name import DefinedName
+
+from arshin_generator.arshin import NS, PORTAL_BYTES, TARGET_BYTES, Schema, export, format_packets, split_paths
+from arshin_generator.confirmations import YEAR_SCOPE, protocol_key
+from arshin_generator.domain import Datum, PdfError
+from arshin_generator.pdf_export import plan_pdf
+from arshin_generator.readers import read_protocol
+from arshin_generator.readers.rtd_print import prepare_pdf_v2
+from arshin_generator.readers.serial_input import serial_input
+from arshin_generator.readers.tpp_print import prepare_pdf as prepare_tpp
+from arshin_generator.storage import Storage
+from arshin_generator.validation import check
+from tests.test_workflow import equipment, fixture, seed_lab
+
+
+RTD_NAMES = {
+    "Count": "J27", "DeviceModel": "A27", "Execution": "B27", "Ex": "C27", "Length": "D27", "Class": "G27",
+    "Wiring": "H27", "Interval": "K27", "Registry": "L27", "VerificationKind": "B1", "VerificationDate": "B24",
+    "Temperature": "B5", "Pressure": "B6", "Humidity": "B7", "Voltage": "B8", "Owner": "C6",
+    "Metrologist": "B23", "Sticker": "B20", "SignMi": "B21", "SignPass": "B22", "Reasons": "F20",
+    "DisplayNumber": "D1", "Conclusion": "C19", "SerialInput": "C2", "DateCode": "J3",
+}
+TPP_NAMES = {
+    "Count": "I3", "DeviceModel": "A3", "Execution": "C3", "Interval": "J3", "Registry": "K3",
+    "VerificationKind": "I1", "VerificationDate": "D15", "Temperature": "E6", "Pressure": "E7", "Humidity": "E8",
+    "Owner": "E5", "Metrologist": "D14", "Sticker": "D11", "SignMi": "D12", "SignPass": "D13",
+    "DisplayNumber": "D1", "Conclusion": "D10", "SerialInput": "D4", "DateCode": "L4",
+    "SerialCount": "P2", "SerialsValid": "P106", "Serials": "P5:P104", "PointCount": "L16",
+    "FormatVersion": "P116", "Number": "P114",
+}
+
+
+def names(book, sheet, fields, values):
+    for field, cell in fields.items():
+        book.defined_names.add(DefinedName("Protocol_" + field, attr_text=f"'{sheet.title}'!{cell}"))
+        if field in values:
+            sheet[cell] = values[field]
+
+
+def named_fixture(path, *, model="ТПП-0392", raw="0001B6", serials=("0001B6",), code="", execution="",
+                  dual=False, primary=True, points=2, customize=None):
+    book = Workbook()
+    tables = book.active
+    tables.title = "Таблицы"
+    report, catalog = (book.create_sheet(title) for title in ("Отчёт", "Оборудование"))
+    catalog.append(("№ госреестра / ФИФ", "Средство", "Номер", "Тип", "Строка для протокола", "Используется"))
+    catalog.append(("10000-10", "Учебное средство", "001", "СИ", "Средство", "+"))
+    resistance = model.startswith(("ТСП", "ТСМ"))
+    count = len(serials)
+    values = {
+        "Count": count, "SerialCount": count, "SerialsValid": True,
+        "DeviceModel": model, "Execution": execution, "Interval": 4 if resistance else 1,
+        "Registry": "56560-14" if resistance else "32632-11",
+        "VerificationKind": "первичной" if primary else "периодической",
+        "VerificationDate": date(2026, 1, 15), "Temperature": 21.3, "Pressure": 99.3, "Humidity": 30,
+        "Owner": "Фактический владелец", "Metrologist": "Тестова А.В.",
+        "SignMi": "-", "SignPass": "V", "DisplayNumber": path.stem,
+        "Conclusion": "годны к применению" if resistance else "Годен", "SerialInput": raw, "DateCode": code,
+        "Class": "B", "Wiring": "2х4" if dual else "4", "Voltage": 220, "PointCount": points,
+    }
+    if resistance:
+        names(book, tables, RTD_NAMES, values)
+        data = book.create_sheet("Данные")
+        for title in ("Списки", "Эталоны"):
+            book.create_sheet(title)
+        names(book, data, {"FormatVersion": "AA13", "SerialCount": "AA8", "SerialsValid": "AA9",
+                           "Serials": "AB2:AB501", "Number": "AA5"}, {**values, "FormatVersion": "TSP_TSM_V2"})
+        data["AA1"] = "NAMED_RANGES_V1"
+        report["A32"] = "Методика поверки:"
+        book["Эталоны"]["G1"] = "Поверен до"
+        tables["A2"], tables["A34"], tables["H26"], tables["J26"] = (
+            "Заводские номера", "Серийный №", "Схема соединения", "Кол-во")
+        for column, title in enumerate(("Блок", "Прибор №", "ЧЭ №", "", "", "", "Номер с кодом", "", "Статус ЧЭ"), 1):
+            data.cell(1, column, title)
+        for index, serial in enumerate(serials):
+            data[f"AB{index + 2}"] = serial
+            digits = serial[:4]
+            for part in range(2 if dual else 1):
+                block = index * (2 if dual else 1) + part
+                entry = (block + 1, index, part + 1, int(digits), serial[4:], digits, serial, serial, "СООТВЕТСТВУЕТ")
+                for col, value in enumerate(entry, 1):
+                    data.cell(block + 2, col, value)
+                for point in (0, 1):
+                    row = 35 + block * 2 + point
+                    for col, value in {3: point * 100, 4: 100, 7: 100, 8: 0.1, 9: -0.1, 10: 1.0}.items():
+                        tables.cell(row, col, value)
+        header_rows, method, conclusion = (20, 345), 33, 336
+        report["J24"] = "Организация-поверитель"
+    else:
+        names(book, tables, TPP_NAMES, {**values, "FormatVersion": "TPP_TPR_V1"})
+        for index, serial in enumerate(serials):
+            start = 20 + index * 10
+            tables.cell(5 + index, 16, serial)
+            tables.cell(start, 1, serial)
+            for point in range(points):
+                for col, value in enumerate((600, 5.2, 600, 5.2, 5.2, 600, 0, 0, 0.1, 1.0), 2):
+                    tables.cell(start + point, col, value)
+            if primary and points >= 2:
+                tables.cell(start, 12, 0)
+                tables.cell(start, 13, 0.05)
+            report.cell(2364 + index, 5, serial)
+            report.cell(2364 + index, 8, "Удовлетворяет заданному классу допуска/удовлетворяет классу 1")
+        header_rows, method, conclusion = (17, 646), 30, 635
+        report["A19"] = f"{model}-{execution}-1250 B/2"
+    report[f"A{method}"] = "Синтетическая методика поверки"
+    report[f"A{conclusion}"] = "Заключение: СИ годны к применению."
+    for row in header_rows:
+        report[f"A{row}"] = f"Протокол № {path.stem}"
+    if customize:
+        customize(book)
+    book.save(path)
+    book.close()
+    return read_protocol(path)
+
+
+class SerialInputTests(unittest.TestCase):
+    def test_ranges_codes_separators_and_suffixes_match_templates(self):
+        self.assertEqual(serial_input('0001–0003; 0005Ж7-1 / "1-2"\n0007B6', "", 100),
+                         ["0001", "0002", "0003", "0005Ж7-1", "1-2", "0007B6"])
+        self.assertEqual(serial_input('0001-1 — 0002A6-1, 0003', "A6", 100), ["0001A6-1", "0002A6-1", "0003A6"])
+        self.assertEqual(serial_input("1 - 2", "", 100), ["1", "2"])
+        self.assertEqual(serial_input("0001–0500", "", 500)[-1], "0500")
+
+    def test_ambiguous_mismatched_and_excess_entries_are_rejected(self):
+        for raw, code, limit in (("1-2", "", 100), ("001–02", "", 100), ("001A1–002B1", "", 100),
+                                 ("001-1–003-2", "", 100), ("01,01", "L1", 100),
+                                 ("0001–0101", "", 100), ("001B6", "b6", 100), ("001,,002", "", 100)):
+            with self.subTest(raw=raw, code=code), self.assertRaises(ValueError):
+                serial_input(raw, code, limit)
+
+
+class NamedProtocolTests(unittest.TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.storage = Storage(self.root / "test.sqlite3")
+        seed_lab(self.storage)
+        self.storage.save_equipment(equipment())
+
+    def checked(self, *protocols):
+        return check(protocols, self.storage.confirmations(), self.storage.entries(),
+                     laboratory=self.storage.laboratory())
+
+    def test_new_rtd_requires_valid_marker_keeps_owner_and_checks_element_indexes(self):
+        def malformed_marker(book):
+            book["Данные"]["AA13"] = "TSP_TSM_V99"
+
+        rejected = named_fixture(self.root / "Маркер.xlsx", model="ТСП-0193", customize=malformed_marker)
+        self.assertTrue(rejected.unsupported)
+        self.assertEqual(rejected.reader, "")
+        valid = named_fixture(self.root / "Двойной.xlsx", model="ТСМ-0193", dual=True)
+        self.assertEqual(valid.reader, "TSP_TSM_V2")
+        self.assertEqual(valid.fields["owner"], Datum("Фактический владелец", "Таблицы!C6", "Фактический владелец"))
+        self.assertEqual(len(valid.instruments), 1)
+        self.assertEqual([reading.index for reading in valid.instruments[0].elements], [1, 2])
+        self.assertFalse(self.checked(valid)[0].blockers)
+        bad = named_fixture(self.root / "ЧЭ.xlsx", model="ТСП-0193", dual=True,
+                            customize=lambda b: b["Данные"].__setitem__("C3", 1))
+        self.assertTrue(bad.issues)
+        self.assertIn("кэши", bad.issues[0])
+        extra = named_fixture(self.root / "Резерв.xlsx", model="ТСП-0193",
+                              customize=lambda b: b["Таблицы"].__setitem__("G37", 100))
+        self.assertIn("Измерение вне заявленных блоков. Проверьте Таблицы!G37.", extra.issues)
+
+    def test_serials_cache_tail_count_owner_and_error_cells(self):
+        for address, value in (("P6", "0002B6"), ("P2", 2), ("P106", False)):
+            bad = named_fixture(self.root / f"{address}.xlsx",
+                                customize=lambda book: book["Таблицы"].__setitem__(address, value))
+            self.assertTrue(bad.serial_issue)
+            self.assertFalse(bad.instruments)
+        missing = named_fixture(self.root / "Владелец.xlsx",
+                                customize=lambda b: b["Таблицы"].__setitem__("E5", None))
+        self.assertIn("ячейку E5", " ".join(self.checked(missing)[0].blockers))
+        error = named_fixture(self.root / "Ошибка.xlsx", customize=lambda b: b["Таблицы"].__setitem__("D11", "#REF!"))
+        self.assertIn("Ошибка Excel в Таблицы!D11.", error.issues)
+
+        def relocated_owner(book):
+            book.defined_names["Protocol_Owner"].attr_text = "'Таблицы'!$N$5"
+            book["Таблицы"]["N5"] = "Владелец из именованного диапазона"
+
+        moved = named_fixture(self.root / "Именованный.xlsx", customize=relocated_owner)
+        self.assertEqual(moved.fields["owner"].value, "Владелец из именованного диапазона")
+        self.assertEqual(moved.fields["owner"].source, "Таблицы!N5")
+
+    def test_tpp_tpr_modifications_and_only_active_measurements(self):
+        for model, execution, points, primary in (
+            ("ТПП-0392", "", 1, True), ("ТПП-0192", "01М", 3, True), ("ТПП-0192А1", "01/БК", 2, True),
+            ("ТПР-0192", "02", 10, False),
+        ):
+            with self.subTest(model=model, points=points):
+                p = named_fixture(self.root / f"{model}-{points}.xlsx", model=model, execution=execution,
+                                  points=points, primary=primary)
+                self.assertEqual(p.reader, "TPP_TPR_V1")
+                self.assertEqual(p.fields["modification"].value, "-".join(filter(None, (model, execution))))
+                self.assertEqual(p.fields["owner"].source, "Таблицы!E5")
+                self.assertNotIn("other", p.fields)
+                self.assertEqual(len(p.instruments[0].elements[0].measurements[0]), points)
+                self.assertFalse(p.instruments[0].problem)
+                self.assertEqual(p.instruments[0].outcome, "pass")
+                self.assertFalse(p.issues)
+
+    def test_individual_and_general_conclusions_and_stability(self):
+        def changed(sheet, address, value):
+            return lambda book: book[sheet].__setitem__(address, value)
+
+        for address, value, message in (("F21", None, "нет числового"), ("H21", 0.2, "нестабильность"),
+                                         ("L20", None, "нестабильность"), ("D10", "Не годен", "расходятся")):
+            p = named_fixture(self.root / f"{address}.xlsx", customize=changed("Таблицы", address, value))
+            issues = " ".join(self.checked(p)[0].blockers).casefold()
+            self.assertIn(message, issues)
+        periodic = named_fixture(self.root / "Заключение.xlsx", primary=False,
+                                 customize=changed("Таблицы", "H21", 0.2))
+        self.assertIn("Индивидуальное заключение расходится", periodic.instruments[0].problem)
+        primary = named_fixture(self.root / "Разные точки.xlsx", primary=True,
+                                customize=lambda b: [b["Таблицы"].__setitem__(c, v)
+                                                     for c, v in (("B21", 900), ("L20", "–"), ("M20", "–"))])
+        self.assertEqual(primary.instruments[0].outcome, "pass")
+
+        def failed_stability(book):
+            tables, report = book["Таблицы"], book["Отчёт"]
+            tables["H20"], tables["H21"], tables["L20"] = -0.07, 0.07, 0.14
+            tables["D10"] = "Не годен"
+            report["A635"] = "Заключение: СИ не годны к применению."
+            report["H2364"] = "Не удовлетворяет заданному классу допуска"
+
+        failed = named_fixture(self.root / "Нестабильность.xlsx", customize=failed_stability)
+        self.assertEqual(failed.instruments[0].outcome, "fail")
+        self.assertFalse(failed.issues)
+        self.assertIn("Укажите причину непригодности", " ".join(self.checked(failed)[0].blockers))
+
+    def test_equipment_family_and_registry_number(self):
+        def mark(book, identifier, label):
+            for cell, value in zip("ABCD", (identifier, label, "001", "Эталон")):
+                book["Оборудование"][f"{cell}2"] = value
+
+        for model, identifier, label, correct in (
+            ("ТПП-0392", "1442.1", "ППО", True), ("ТПР-0192", "41201-77", "ПРО", True),
+            ("ТПП-0392", "41201-77", "СИ", False), ("ТПР-0192", "1442.1", "ППО", False),
+        ):
+            with self.subTest(model=model, identifier=identifier):
+                p = named_fixture(self.root / "Эталон.xlsx", model=model,
+                                  customize=lambda b: mark(b, identifier, label))
+                self.assertEqual(not p.issues, correct)
+        p = named_fixture(self.root / "Тип.xlsx",
+                          customize=lambda b: b["Таблицы"].__setitem__("K3", "12345-12"))
+        self.assertIn("32632-11", p.modification_issue)
+
+    def test_mixed_xml_packet_sizes_and_old_confirmation(self):
+        old = fixture(self.root / "Старый.xlsx", "Старый", "999B6", count=250, sticker="")
+        self.assertEqual(old.reader, "rtd-v1")
+        self.storage.save_confirmation(YEAR_SCOPE, protocol_key(old), {"manufacture_year": "2025"}, "Тест", "Тест")
+        rtd = named_fixture(self.root / "ТСП.xlsx", model="ТСП-0193", dual=True, raw="0001–0500", code="B6",
+                            serials=tuple(f"{i:04d}B6" for i in range(1, 501)))
+        tpp = named_fixture(self.root / "ТПП.xlsx", raw="0001Ж7-1, 0002–0100Ж7",
+                            serials=("0001Ж7-1", *(f"{i:04d}Ж7" for i in range(2, 101))))
+        for protocol in (old, rtd, tpp):
+            for key in ("additional", "structure", "brief"):
+                protocol.fields[key] = Datum("П" * 1000, "Испытание размера")
+        original = {p.path: sha256(p.path.read_bytes()).digest() for p in (old, rtd, tpp)}
+        results = self.checked(old, rtd, tpp)
+        self.assertEqual(len(results), 850)
+        self.assertEqual(results[0].value("manufacture_year"), "2025")
+        self.assertTrue(all(not r.blockers for r in results), [r.blockers for r in results if r.blockers][:3])
+        schema = Schema()
+        packets = format_packets(results, schema)
+        self.assertGreater(len(packets), 1)
+        self.assertTrue(all(len(payload) <= TARGET_BYTES < PORTAL_BYTES for payload, _ in packets))
+        paths = split_paths(self.root, "Смешанный", len(packets))
+        export(packets, schema, paths, self.storage, "Тест")
+        numbers = []
+        for path in paths:
+            root, issues, _ = schema.inspect(path.read_bytes())
+            self.assertFalse(issues)
+            numbers.extend(root.xpath("g:result/g:miInfo/g:singleMI/g:manufactureNum/text()", namespaces={"g": NS}))
+            self.assertIn("Фактический владелец", [node.text for node in root.findall(f".//{{{NS}}}miOwner")])
+        self.assertEqual(numbers, [r.instrument.serial for r in results])
+        history, _ = self.storage.export_page()
+        self.assertEqual(history[0]["instruments"], 850)
+        self.assertEqual(history[0]["protocols"], 3)
+        self.assertTrue(self.storage.laboratory())
+        self.assertEqual(original, {path: sha256(path.read_bytes()).digest() for path in original})
+
+    def test_pdf_routing_checks_new_versions_and_preserves_input(self):
+        paths = [named_fixture(self.root / "ТСП.xlsx", model="ТСП-0193").path,
+                 named_fixture(self.root / "ТПР.xlsx", model="ТПР-0192").path]
+        before = [path.read_bytes() for path in paths]
+        jobs = plan_pdf(paths, self.root)
+        self.assertEqual([job.source for job in jobs], paths)
+        self.assertEqual([path.read_bytes() for path in paths], before)
+
+
+class NamedPrintTests(unittest.TestCase):
+    def test_tpp_print_layout_keeps_only_active_ranges_including_signature(self):
+        for kind in ("первичной", "периодической"):
+            with self.subTest(kind=kind):
+                book, report, catalog = Mock(), Mock(), Mock()
+                book.Worksheets.side_effect = {"Отчёт": report, "Оборудование": catalog}.__getitem__
+                numbers = (("001A6",), ("002A6",)) + ((None,),) * 98
+                values = {"DisplayNumber": "Партия", "SerialInput": "001–002A6", "DateCode": "", "SerialCount": 2,
+                          "SerialsValid": True, "Serials": numbers, "Count": 2, "PointCount": 3, "VerificationKind": kind}
+                book.Names.side_effect = lambda name: SimpleNamespace(
+                    RefersToRange=SimpleNamespace(Value2=values[name.removeprefix("Protocol_")]))
+                catalog.Range.return_value.Value2 = (("+", 1),)
+                cell_values = {"A17": "Протокол № Партия", "A646": "Приложение № Партия", "B657": "Зав. №",
+                               "B2362": "Заключение", "E2364:E2463": numbers, "H20": "001–002A6"}
+                ranges = {}
+                report.Range.side_effect = lambda key: ranges.setdefault(key, Mock(Value2=cell_values.get(key), Width=300))
+                rows = {}
+                report.Rows.side_effect = lambda key: rows.setdefault(key, Mock(Height=40))
+                report.ProtectContents = True
+                report.HPageBreaks.Count = 0
+                self.assertEqual(prepare_tpp(book, Path("Партия.xlsm")), ("Отчёт",))
+                report.Unprotect.assert_called_once_with()
+                self.assertEqual(report.PageSetup.PrintArea, "$A$1:$Z$2467")
+                self.assertEqual(report.PageSetup.PaperSize, 9)
+                self.assertFalse(rows["659:661"].Hidden)
+                self.assertFalse(rows["671:673"].Hidden)
+                self.assertFalse(rows["2464:2467"].Hidden)
+                self.assertEqual("1857:1861" in rows, kind == "первичной")
+
+    def test_rtd_v2_print_rejects_bad_cache_before_modifying_report(self):
+        book, report = Mock(), Mock()
+        book.Worksheets.side_effect = {"Отчёт": report, "Оборудование": Mock(), "Таблицы": Mock()}.__getitem__
+        values = {"DisplayNumber": "Партия", "SerialInput": "001", "DateCode": "", "SerialCount": 1,
+                  "SerialsValid": True, "Serials": (("002",),) + ((None,),) * 499, "Count": 1}
+        book.Names.side_effect = lambda name: SimpleNamespace(
+            RefersToRange=SimpleNamespace(Value2=values[name.removeprefix("Protocol_")]))
+        report.Range.return_value.Value2 = "Протокол № Партия"
+        with self.assertRaisesRegex(PdfError, "заводские номера различаются"):
+            prepare_pdf_v2(book, Path("Партия.xlsm"))
+        report.Unprotect.assert_not_called()
+        report.Rows.assert_not_called()

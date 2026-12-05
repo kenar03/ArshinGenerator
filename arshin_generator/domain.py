@@ -94,6 +94,7 @@ class Protocol:
     source_stamp: FileStamp | None = None
     source_problem: str | None = None
     restore_pending: bool = False
+    preserve_serials: bool = False
 
 
 @dataclass(frozen=True)

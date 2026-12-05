@@ -191,7 +191,7 @@ def format_packets(results: list[Result], schema: Schema, limit: int = TARGET_BY
         identifier = f"{result.protocol.number} / {result.instrument.serial}"
         if not CANONICAL_NAME.fullmatch(str(result.value("metrologist") or "")):
             raise ValueError(f"{identifier}: поверитель должен быть записан в формате «Фамилия И.О.».")
-        if serial(result.instrument.serial) != result.instrument.serial:
+        if not result.protocol.preserve_serials and serial(result.instrument.serial) != result.instrument.serial:
             raise ValueError(f"{identifier}: проверьте латинский алфавит заводского номера.")
         try:
             record = result_element(result)

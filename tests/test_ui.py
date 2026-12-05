@@ -114,6 +114,29 @@ class InterfaceTests(unittest.TestCase):
             loop.exec()
             self.assertFalse(task in (main.thread, main.lookup_thread, main.xml_thread, main.source_open_task))
 
+    def test_imports_old_and_new_protocol_formats_into_one_workspace(self):
+        from tests.test_named_protocols import named_fixture
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            main = self.window(root)
+            old = fixture(root / "Старый.xlsx", "Старый", "999B6", sticker="")
+            rtd = named_fixture(root / "ТСМ.xlsx", model="ТСМ-0193", dual=True)
+            tpp = named_fixture(root / "ТПП.xlsx", model="ТПП-0392", points=1)
+            tpr = named_fixture(root / "ТПР.xlsx", model="ТПР-0192", execution="02", primary=False)
+            main.import_paths([p.path for p in (old, rtd, tpp, tpr)])
+            self.wait_for_import(main)
+            self.assertEqual(main.tabs.bar.count(), 1)
+            self.assertEqual([p.reader for p in main.protocols], [p.reader for p in (old, rtd, tpp, tpr)])
+            table_formats = [values[1][2] for values in main.source_model.rows]
+            self.assertEqual(table_formats, ["ТСП/ТСМ", "ТСП/ТСМ", "ТПП/ТПР", "ТПП/ТПР"])
+            preview = ProtocolPage(main, main.protocols[-1])
+            texts = [label.text() for label in preview.findChildren(QLabel)]
+            self.assertIn("ТПР-0192-02", texts)
+            self.assertIn("Фактический владелец", texts)
+            preview.deleteLater()
+            main.close()
+
     def verify_protocols(self, main):
         main.workspace.type_lookups = {"56560-14": TypeLookup(title="Термопреобразователи сопротивления")}
         main.workspace.lookups = {
