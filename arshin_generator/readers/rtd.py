@@ -9,7 +9,7 @@ from ..domain import Datum, ElementReading, Equipment, Instrument, Protocol
 from ..normalization import DASHES, family_prefix, serial, serial_list
 from ..public_registry import TYPE_NUMBER
 from .equipment import catalog_fields, equipment_item, marked_equipment
-from .named_protocol import condition, matrix as _matrix, sign
+from .named_protocol import FORMAT_NAME, condition, matrix as _matrix, sign
 from .rtd_print import prepare_pdf
 
 VERSION = "rtd-v1"
@@ -86,8 +86,9 @@ def _present(value) -> str:
 def matches(book) -> bool:
     required = {"Таблицы", "Отчёт", "Данные", "Списки", "Эталоны", "Оборудование"}
     if not required.issubset(book.sheetnames) or (
-        {"Protocol_FormatVersion", "Protocol_SerialInput"} & book.defined_names.keys()
-        or book["Данные"]["AA1"].value == "NAMED_RANGES_V1"
+        {FORMAT_NAME, "Protocol_SerialInput", "Protocol_Serials"} & book.defined_names.keys()
+        or _text(book["Данные"]["AA13"].value)
+        or _text(book["Таблицы"]["J2"].value) == "Код даты (при наличии)"
     ):
         return False
     t = _matrix(book["Таблицы"], 34, 12)

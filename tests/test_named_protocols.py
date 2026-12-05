@@ -12,9 +12,9 @@ from openpyxl.workbook.defined_name import DefinedName
 from arshin_generator.arshin import NS, PORTAL_BYTES, TARGET_BYTES, Schema, export, format_packets, split_paths
 from arshin_generator.confirmations import YEAR_SCOPE, protocol_key
 from arshin_generator.domain import Datum, PdfError
-from arshin_generator.pdf_export import plan_pdf
-from arshin_generator.readers import read_protocol
-from arshin_generator.readers.rtd_print import prepare_pdf_v2
+from arshin_generator.pdf_export import plan_pdf, print_reader
+from arshin_generator.readers import read_protocol, rtd, rtd_v2
+from arshin_generator.readers.rtd_print import prepare_pdf, prepare_pdf_v2
 from arshin_generator.readers.serial_input import serial_input
 from arshin_generator.readers.tpp_print import prepare_pdf as prepare_tpp
 from arshin_generator.storage import Storage
@@ -150,6 +150,57 @@ class NamedProtocolTests(unittest.TestCase):
     def checked(self, *protocols):
         return check(protocols, self.storage.confirmations(), self.storage.entries(),
                      laboratory=self.storage.laboratory())
+
+    def test_legacy_exchange_marker_keeps_legacy_reader_and_pdf_adapter(self):
+        from tests.test_workflow import RtdTemplateTests
+
+        def legacy_exchange(book):
+            tables, data = book["Таблицы"], book["Данные"]
+            names(book, tables, {
+                "Count": "J27", "Humidity": "B7", "Pressure": "B6", "Range": "I27", "Registry": "L27",
+                "Temperature": "B5", "VerificationDate": "B24", "Voltage": "B8",
+            }, {})
+            names(book, data, {
+                "ExchangeVersion": "AA1", "RecordId": "AA2", "JournalPath": "AA3", "JournalId": "AA4",
+                "Number": "AA5", "Order": "AA6",
+            }, {"ExchangeVersion": "NAMED_RANGES_V1", "Number": "Старый"})
+            tables["I2"] = "Да"
+            for row, start, end in ((2, 1, 2), (3, 3, 3), (4, 4, 4)):
+                tables[f"D{row}"], tables[f"F{row}"], tables[f"G{row}"] = start, end, "B6"
+            tables["B19"] = "№001B6-002B6, 003B6, 004B6"
+            RtdTemplateTests.extended_layout(book, 1)
+
+        p = fixture(self.root / "Старый.xlsx", "Старый", "001B6", count=4, sticker="", customize=legacy_exchange)
+        self.assertEqual(p.reader, "rtd-v1")
+        self.assertFalse(p.error or p.issues or p.serial_issue)
+        self.assertEqual([i.serial for i in p.instruments], ["001B6", "002B6", "003B6", "004B6"])
+        self.assertTrue(all(i.outcome == "pass" for i in p.instruments))
+        reader = print_reader(p.path)
+        self.assertIs(reader, rtd)
+        self.assertIs(reader.prepare_pdf, prepare_pdf)
+
+    def test_damaged_new_rtd_never_uses_legacy_adapter(self):
+        signals = ("Protocol_FormatVersion", "Protocol_SerialInput", "Protocol_Serials", "AA13", "J2")
+
+        def retain_signal(book, signal):
+            for name in signals[:3]:
+                if name != signal:
+                    del book.defined_names[name]
+            book["Данные"]["AA1"] = None
+            book["Данные"]["AA13"] = "TSP_TSM_V99" if signal == "AA13" else None
+            book["Таблицы"]["J2"] = "Код даты (при наличии)" if signal == "J2" else None
+
+        for signal in signals:
+            with self.subTest(signal=signal):
+                p = named_fixture(self.root / f"{signal}.xlsx", model="ТСП-0193",
+                                  customize=lambda book: retain_signal(book, signal))
+                self.assertTrue(p.unsupported)
+                self.assertEqual(p.reader, "")
+                with self.assertRaisesRegex(PdfError, "Не удалось определить тип протокола"):
+                    print_reader(p.path)
+
+        valid = named_fixture(self.root / "Новый.xlsx", model="ТСП-0193")
+        self.assertIs(print_reader(valid.path), rtd_v2)
 
     def test_new_rtd_requires_valid_marker_keeps_owner_and_checks_element_indexes(self):
         def malformed_marker(book):
