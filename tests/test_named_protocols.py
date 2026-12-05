@@ -151,6 +151,44 @@ class NamedProtocolTests(unittest.TestCase):
         return check(protocols, self.storage.confirmations(), self.storage.entries(),
                      laboratory=self.storage.laboratory())
 
+    def test_rtd_distinguishes_measurement_and_conclusion_problems(self):
+        cases = (
+            ("Таблицы", "G36", None, "incomplete", "Не завершены измерения"),
+            ("Таблицы", "H35", "-----", "incomplete", "Не завершены измерения"),
+            ("Таблицы", "G35", "число", "invalid", "Некорректные результаты измерений"),
+            ("Таблицы", "G35", "#DIV/0!", "invalid", "Некорректные результаты измерений"),
+            ("Таблицы", "J37", -1, "invalid", "Некорректные результаты измерений"),
+            ("Данные", "I3", None, "conclusion", "Не определено заключение"),
+            ("Данные", "I3", "НЕ СООТВЕТСТВУЕТ", "conclusion", "Результаты измерений не соответствуют заключению"),
+            ("Таблицы", "C19", None, "conclusion", "Не заполнено итоговое заключение"),
+        )
+        for modern in (False, True):
+            for sheet, cell, value, kind, message in cases:
+                with self.subTest(modern=modern, cell=cell, value=value):
+                    def customize(book):
+                        book[sheet][cell].value = value
+
+                    path = self.root / "Измерения.xlsx"
+                    protocol = (named_fixture(path, model="ТСП-0193", dual=True, customize=customize) if modern
+                                else fixture(path, "Измерения", "001B6", dual=True, customize=customize))
+                    self.assertEqual(protocol.reader, rtd_v2.VERSION if modern else rtd.VERSION)
+                    records = self.checked(protocol)
+                    self.assertEqual(records[0].instrument.problem_kind, kind)
+                    self.assertTrue(any(message in issue for issue in records[0].data_issues))
+                    with self.assertRaisesRegex(ValueError, "без блокирующих замечаний"):
+                        format_packets(records, Schema())
+
+    def test_rtd_one_point_ignores_unused_row_in_both_formats(self):
+        def one_point(book):
+            book["Таблицы"]["G27"] = "С"
+            book["Таблицы"]["G36"] = "#REF!"
+        path = self.root / "Точка.xlsx"
+        for protocol in (fixture(path, "Точка", "001B6", customize=one_point),
+                         named_fixture(path, model="ТСП-0193", customize=one_point)):
+            with self.subTest(reader=protocol.reader):
+                self.assertEqual(protocol.instruments[0].outcome, "pass")
+                self.assertEqual(protocol.instruments[0].problem_kind, "")
+
     def test_legacy_exchange_marker_keeps_legacy_reader_and_pdf_adapter(self):
         from tests.test_workflow import RtdTemplateTests
 

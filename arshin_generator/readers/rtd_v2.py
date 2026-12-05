@@ -3,7 +3,7 @@ import logging
 from ..domain import Datum
 from . import rtd
 from .equipment import marked_equipment
-from .named_protocol import NamedProtocol, check_conclusions, condition, matches_version, matrix, present, text
+from .named_protocol import NamedProtocol, condition, matches_version, matrix, present, text
 from .rtd_print import prepare_pdf_v2 as prepare_pdf
 
 
@@ -66,4 +66,4 @@ def read(book, protocol):
         extra = next((row for row in range(reserve, len(tables)) if tables[row][6] not in ("", None)), None)
         if extra is not None:
             protocol.issues.append(f"Есть измерение вне списка партии (Таблицы, G{extra}). Проверьте количество приборов.")
-    check_conclusions(protocol, f"{named.field('Conclusion')[1]} и Отчёт!A336")
+    rtd.check_rtd_conclusions(protocol, f"{named.field('Conclusion')[1]} и Отчёт!A336")

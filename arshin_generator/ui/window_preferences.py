@@ -11,32 +11,39 @@ GEOMETRY_SETTING = "main_window_geometry"
 COLUMNS_SETTING = "protocol_column_widths"
 
 
-def restore_geometry(window, storage):
-    fallback = window.geometry()
+def restore_geometry(window, storage, preferred_width):
+    normal = window.geometry()
+    areas = [screen.availableGeometry() for screen in QApplication.screens()]
+    available = QApplication.primaryScreen().availableGeometry()
+    maximized = restored = False
     try:
-        if not (raw := storage.setting(GEOMETRY_SETTING)):
-            return
-        data = json.loads(raw)
-        if not isinstance(data, dict) or type(data.get("maximized")) is not bool:
-            raise ValueError("Неверный формат геометрии окна")
-        geometry = base64.b64decode(data["qt"], validate=True)
-        if not window.restoreGeometry(QByteArray(geometry)):
-            raise ValueError("Qt не восстановил геометрию окна")
-        normal = window.normalGeometry() if window.isMaximized() else window.geometry()
-        window.setWindowState(Qt.WindowState.WindowNoState)
-        if not any(screen.availableGeometry().contains(normal) for screen in QApplication.screens()):
-            raise ValueError("Сохранённое окно не помещается на доступных экранах")
-        window.setGeometry(normal)
-        if data["maximized"]:
-            window.setWindowState(Qt.WindowState.WindowMaximized)
+        if raw := storage.setting(GEOMETRY_SETTING):
+            data = json.loads(raw)
+            if not isinstance(data, dict) or type(data.get("maximized")) is not bool:
+                raise ValueError("Неверный формат геометрии окна")
+            geometry = base64.b64decode(data["qt"], validate=True)
+            if not window.restoreGeometry(QByteArray(geometry)):
+                raise ValueError("Qt не восстановил геометрию окна")
+            normal = window.normalGeometry() if window.isMaximized() else window.geometry()
+            area = next((area for area in areas if area.contains(normal.center())), None)
+            if area is not None:
+                available, restored = area, True
+            maximized = data["maximized"]
     except (ValueError, TypeError, KeyError, sqlite3.Error):
         logging.info("Не удалось восстановить геометрию основного окна", exc_info=True)
-        window.setWindowState(Qt.WindowState.WindowNoState)
-        available = QApplication.primaryScreen().availableGeometry()
-        fallback.setWidth(max(window.minimumWidth(), min(fallback.width(), available.width())))
-        fallback.setHeight(max(window.minimumHeight(), min(fallback.height(), available.height())))
-        fallback.moveCenter(available.center())
-        window.setGeometry(fallback)
+    window.setWindowState(Qt.WindowState.WindowNoState)
+    # Размеры виджетов и рабочей области Qt выражены в одних логических пикселях.
+    window.winId()
+    available = available.marginsRemoved(window.windowHandle().frameMargins())
+    normal.setWidth(min(max(normal.width(), preferred_width), available.width()))
+    normal.setHeight(min(normal.height(), available.height()))
+    if not restored:
+        normal.moveCenter(available.center())
+    normal.moveLeft(max(available.left(), min(normal.left(), available.right() - normal.width() + 1)))
+    normal.moveTop(max(available.top(), min(normal.top(), available.bottom() - normal.height() + 1)))
+    window.setGeometry(normal)
+    if maximized:
+        window.setWindowState(Qt.WindowState.WindowMaximized)
 
 
 def restore_columns(header, storage, setting, first):

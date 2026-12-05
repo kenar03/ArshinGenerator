@@ -199,15 +199,16 @@ class RegistrySession:
             types = {number: workers.submit(find_type, number) for number in sorted(numbers)}
             pending_equipment = workers.map(find_equipment, requests.values())
             total = len(types) + len(requests)
+            step = 1 if total <= 50 else 8
             checked_types = {}
             for done, (number, future) in enumerate(types.items(), 1):
                 checked_types[number] = future.result()
-                if progress and (done % 8 == 0 or done == total):
+                if progress and (done % step == 0 or done == total):
                     progress(done, total)
             equipment = {}
             for done, (key, result) in enumerate(zip(requests, pending_equipment), len(types) + 1):
                 equipment[key] = result
-                if progress and (done % 8 == 0 or done == total):
+                if progress and (done % step == 0 or done == total):
                     progress(done, total)
         for number, result in checked_types.items():
             if not result.paused:

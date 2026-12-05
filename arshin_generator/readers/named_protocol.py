@@ -110,6 +110,7 @@ def check_conclusions(protocol, source):
     if issue:
         logging.info("Протокол [%s]: %s %s", protocol.digest[:12], issue, source)
         protocol.issues.append(issue + " Сверьте заключение на листах «Таблицы» и «Отчёт».")
+    return bool(issue)
 
 
 class NamedProtocol:

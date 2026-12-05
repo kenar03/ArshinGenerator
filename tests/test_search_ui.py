@@ -215,8 +215,13 @@ class SearchTests(unittest.TestCase):
         main.tabs.new_tab()
         self.assertEqual([header.sectionSize(i) for i in range(5)], [34, *widths])
         main.close()
-        reopened = self.window()
-        self.assertEqual(reopened.geometry(), expected)
+        large = SimpleNamespace(availableGeometry=lambda: QRect(0, 0, 1500, 900))
+        with patch("arshin_generator.ui.window_preferences.QApplication.screens", return_value=[large]), \
+                patch("arshin_generator.ui.window_preferences.QApplication.primaryScreen", return_value=large):
+            reopened = self.window()
+        fitted = QRect(expected)
+        fitted.setWidth(reopened.action_row_width())
+        self.assertEqual(reopened.geometry(), fitted)
         self.assertEqual([reopened.source.columnWidth(i) for i in range(5)], [34, *widths])
         saved = self.storage.setting(GEOMETRY_SETTING)
         smaller = QRect(1600, 100, 1000, 740)
@@ -232,6 +237,40 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(fallback.source.columnWidth(0), 34)
         self.assertEqual(fallback.source.columnWidth(2), 128)
         self.assertNotEqual(saved, self.storage.setting(GEOMETRY_SETTING))
+
+    def test_action_row_width_at_startup_and_on_narrow_screen(self):
+        large = SimpleNamespace(availableGeometry=lambda: QRect(0, 0, 1500, 900))
+        with patch("arshin_generator.ui.window_preferences.QApplication.screens", return_value=[large]), \
+                patch("arshin_generator.ui.window_preferences.QApplication.primaryScreen", return_value=large):
+            main = self.window()
+        main.show()
+        self.app.processEvents()
+        needed = main.action_row_width()
+        self.assertGreaterEqual(main.width(), needed)
+        self.assertEqual(main.add_btn.y(), main.export_btn.y())
+        main.resize(needed + 40, 480)
+        wide_geometry = main.geometry()
+        main.close()
+
+        def restore_on_large_screen(window, _):
+            window.setGeometry(wide_geometry)
+            return True
+
+        with patch("arshin_generator.ui.window_preferences.QApplication.screens", return_value=[large]), \
+                patch("arshin_generator.ui.window_preferences.QApplication.primaryScreen", return_value=large), \
+                patch.object(type(main), "restoreGeometry", restore_on_large_screen):
+            wide = self.window()
+        self.assertEqual(wide.width(), needed + 40)
+
+        area = QRect(0, 0, needed - 35, 740)
+        screen = SimpleNamespace(availableGeometry=lambda: area)
+        with patch("arshin_generator.ui.window_preferences.QApplication.screens", return_value=[screen]), \
+                patch("arshin_generator.ui.window_preferences.QApplication.primaryScreen", return_value=screen):
+            narrow = self.window()
+        narrow.show()
+        self.app.processEvents()
+        self.assertTrue(area.contains(narrow.frameGeometry()))
+        self.assertGreater(narrow.export_btn.y(), narrow.add_btn.y())
 
     def test_maximized_and_minimized_window_restore_to_usable_state(self):
         main = self.window()

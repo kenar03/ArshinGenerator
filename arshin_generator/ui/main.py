@@ -87,14 +87,16 @@ class ImportThread(QThread):
             if not paths:
                 self.no_files = True
                 return
-        self.progress.emit(0, len(paths))
-        for index, path in enumerate(paths):
+        total = len(paths)
+        step = 1 if total <= 50 else 8
+        self.progress.emit(0, total)
+        for done, path in enumerate(paths, 1):
             if self.journal:
-                protocol = self.read_journal_protocol(links[index])
+                protocol = self.read_journal_protocol(links[done - 1])
             else:
                 protocol = read_protocol(path)
-            if index % 8 == 7 or index + 1 == len(paths):
-                self.progress.emit(index + 1, len(paths))
+            if done % step == 0 or done == total:
+                self.progress.emit(done, total)
             if protocol is None:
                 continue
             protocols.append(protocol)
@@ -345,7 +347,7 @@ class MainWindow(QMainWindow):
                   context=Qt.ShortcutContext.WidgetWithChildrenShortcut)
         sizes.resizeSection(1, 150)
         self.protocol_columns = AdaptiveColumns(self.source, self.storage, flexible=(1, 4))
-        restore_geometry(self, self.storage)
+        restore_geometry(self, self.storage, self.action_row_width())
         self.window_was_maximized = self.isMaximized()
         self.recheck(restore_view=True)
 
@@ -375,12 +377,15 @@ class MainWindow(QMainWindow):
         self.notice.setText(text)
         self.notice.setVisible(bool(text))
 
+    def action_row_width(self):
+        margins = self.centralWidget().layout().contentsMargins()
+        return (self.file_actions.sizeHint().width() + self.export_actions.sizeHint().width()
+                + margins.left() + margins.right() + self.action_bar.spacing())
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        margins = self.centralWidget().layout().contentsMargins()
-        needed = (self.file_actions.sizeHint().width() + self.export_actions.sizeHint().width()
-                  + margins.left() + margins.right() + self.action_bar.spacing())
-        direction = QBoxLayout.Direction.LeftToRight if event.size().width() >= needed else QBoxLayout.Direction.TopToBottom
+        direction = (QBoxLayout.Direction.LeftToRight if event.size().width() >= self.action_row_width()
+                     else QBoxLayout.Direction.TopToBottom)
         self.action_bar.setDirection(direction)
 
     def closeEvent(self, event):

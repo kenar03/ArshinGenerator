@@ -273,7 +273,14 @@ def read(book, protocol: Protocol) -> None:
                 protocol.issues.append(f"Ошибка Excel в строке средства поверки Таблицы!A{row}.")
     points = 1 if _text(t[27][6]).upper() in {"C", "С"} else 2
     _instruments(protocol, t, data, points)
-    check_conclusions(protocol, f"Таблицы!C19 и {conclusion_cell}")
+    check_rtd_conclusions(protocol, f"Таблицы!C19 и {conclusion_cell}")
+
+
+def check_rtd_conclusions(protocol, source):
+    if check_conclusions(protocol, source):
+        for instrument in protocol.instruments:
+            if instrument.outcome:
+                instrument.problem_kind = "conclusion"
 
 
 def _source_ranges(t, declared):
@@ -333,14 +340,20 @@ def _instruments(protocol: Protocol, t: list, data: list, points: int, named_ser
         if not number or raw != _text(padded) + _text(suffix):
             malformed.append(r)
         values = tuple(tuple(line[c] for c in MEASUREMENT_COLUMNS) for line in rows)
-        if any(isinstance(value, str) and value.startswith("#") for line in values for value in line):
-            invalid_measurements.add(index)
         measured = len(values) == points and (points != 1 or values[0][0] == 0) and all(
             type(value) in (int, float) and isfinite(value) for line in values for value in line
         ) and all(line[-1] >= 0 for line in values)
-        by_index[index].append((number, raw, ElementReading(
-            part, _text(status), measured, f"Данные!I{r}, Таблицы!C{first}:J{first + points - 1}", values if measured else ()
-        )))
+        source = f"Данные!I{r}, Таблицы!C{first}:J{first + points - 1}"
+        if not measured and (
+            any(type(line[-1]) in (int, float) and line[-1] < 0 for line in values)
+            or any(_invalid_measurement(value) for line in values for value in line)
+            or (points == 1 and values and type(values[0][0]) in (int, float) and values[0][0] != 0)
+        ):
+            invalid_measurements.add(index)
+            logging.info("Протокол [%s], СИ %s: некорректные измерения (%s): %r.",
+                         protocol.digest[:12], number, source, values)
+        by_index[index].append((number, raw, ElementReading(part, _text(status), measured, source,
+                                                          values if measured else ())))
     if malformed:
         logging.info("Протокол [%s]: ошибочные номера или индексы ЧЭ в строках «Данные»: %s.",
                      protocol.digest[:12], malformed[:12])
@@ -361,7 +374,10 @@ def _instruments(protocol: Protocol, t: list, data: list, points: int, named_ser
             problem = "Недостающий или повторный чувствительный элемент."
         else:
             mismatched = next((e for e in elements if _status_disagrees(e)), None)
-            if mismatched:
+            if index in invalid_measurements and mismatched is None:
+                problem = "Некорректные результаты измерений. Проверьте измерения и допуски."
+                problem_kind = "invalid"
+            elif mismatched:
                 logging.info("Протокол [%s], СИ %s: заключение ЧЭ расходится с допусками (%s).",
                              protocol.digest[:12], number, mismatched.source)
                 problem = "Результаты измерений не соответствуют заключению. Проверьте измерения и допуски."
@@ -371,10 +387,11 @@ def _instruments(protocol: Protocol, t: list, data: list, points: int, named_ser
         source = ", ".join(item.source.split(", ", 1)[0] for item in elements)
         source += " / Protocol_Serials" if named else " / Таблицы!B19"
         if not outcome and not problem_kind:
-            if problem or index in invalid_measurements:
+            if problem:
                 problem_kind = "invalid"
             elif all(element.complete for element in elements):
                 problem_kind = "conclusion"
+                problem = "Не определено заключение. Проверьте заключение в Excel."
             else:
                 problem_kind = "incomplete"
         protocol.instruments.append(Instrument(number, parts[0][1], source, elements, problem, outcome, problem_kind))
@@ -401,6 +418,13 @@ def _instruments(protocol: Protocol, t: list, data: list, points: int, named_ser
                 protocol.instruments = [Instrument(n, "", "Таблицы!B19") for n in serial_list(_text(t[19][1]))]
             except ValueError:
                 pass
+
+
+def _invalid_measurement(value):
+    if type(value) in (int, float):
+        return not isfinite(value)
+    # В незаполненных ячейках формулы шаблона могут возвращать «-----».
+    return bool(_text(value).strip("-‐‑–—− \t\n\r"))
 
 
 def _status_disagrees(reading: ElementReading) -> bool:

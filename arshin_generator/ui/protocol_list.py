@@ -23,7 +23,7 @@ def status_icon(color):
     return QIcon(pixmap)
 
 ALIGNMENTS = (Qt.AlignmentFlag.AlignHCenter, Qt.AlignmentFlag.AlignLeft, Qt.AlignmentFlag.AlignLeft,
-              Qt.AlignmentFlag.AlignHCenter, Qt.AlignmentFlag.AlignHCenter)
+              Qt.AlignmentFlag.AlignHCenter, Qt.AlignmentFlag.AlignLeft)
 STATUS_FILTERS = {
     "": ("Все протоколы", ()),
     "ready": ("Готовые", (READY,)),

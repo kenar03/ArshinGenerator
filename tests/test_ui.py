@@ -14,7 +14,7 @@ from unittest.mock import patch
 from urllib.error import URLError
 
 from openpyxl import load_workbook
-from PySide6.QtCore import QEventLoop, QTimer, Qt
+from PySide6.QtCore import QEventLoop, QPoint, QTimer, Qt
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
@@ -34,7 +34,7 @@ from arshin_generator.source_files import CHANGED, UNAVAILABLE, check_content
 from arshin_generator.registry import EquipmentCandidate, EquipmentLookup, lookup_equipment, lookup_key
 from arshin_generator.ui.export_history import HistoryPage
 from arshin_generator.ui.dialogs import XmlPage
-from arshin_generator.ui.main import MainWindow
+from arshin_generator.ui.main import ImportThread, MainWindow
 from arshin_generator.ui.style import apply_theme
 from arshin_generator.ui.protocols import ProtocolPage, serial_summary
 from arshin_generator.verification import RegistrySession, TypeLookup
@@ -167,6 +167,31 @@ class InterfaceTests(unittest.TestCase):
             self.assertFalse(reopened.can_export)
             reopened.close()
 
+    def test_status_column_alignment_and_sort_indicator(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            main = self.window(root)
+            loaded = fixture(root / "Книга.xlsx", "Книга", "001B6")
+            failed = replace(loaded, path=root / "Ошибка.xlsx", error="Ошибка чтения")
+            main.protocols = [loaded, failed]
+            main.recheck()
+            main.show()
+            self.app.processEvents()
+            header = main.source.horizontalHeader()
+            model = main.source_model
+            role = Qt.ItemDataRole.TextAlignmentRole
+            for value in (model.headerData(4, Qt.Orientation.Horizontal, role), model.index(0, 4).data(role)):
+                self.assertEqual(value, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            self.assertFalse(model.index(0, 4).data(Qt.ItemDataRole.DecorationRole).isNull())
+            pos = QPoint(header.sectionViewportPosition(4) + 10, header.height() // 2)
+            QTest.mouseClick(header.viewport(), Qt.MouseButton.LeftButton, pos=pos)
+            self.assertEqual(header.sortIndicatorSection(), 4)
+            order = header.sortIndicatorOrder()
+            first = model.rows[0][0].path
+            QTest.mouseClick(header.viewport(), Qt.MouseButton.LeftButton, pos=pos)
+            self.assertNotEqual(header.sortIndicatorOrder(), order)
+            self.assertNotEqual(model.rows[0][0].path, first)
+
     def test_protocol_columns_fill_viewport_and_keep_preferences(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -278,18 +303,50 @@ class InterfaceTests(unittest.TestCase):
             main.protocols = [protocol]
             main.recheck()
             page = ProtocolPage(main, protocol)
+            page.show()
+            self.app.processEvents()
             def section():
                 return next(b for b in page.scroll.widget().findChildren(QToolButton)
                             if b.text() == "Сведения о поверке")
 
             self.assertEqual(page.instrument_model.rows[0][1][2], "Не завершены измерения")
             self.assertTrue(section().isChecked())
-            section().click()
+            self.assertEqual(section().arrowType(), Qt.ArrowType.DownArrow)
+            self.assertGreater(section().width(), section().sizeHint().width())
+            self.assertIn("background: transparent", section().styleSheet())
+            self.assertNotIn("protocolSectionHeader", page.open_excel_btn.styleSheet())
+            QTest.mouseClick(section(), Qt.MouseButton.LeftButton,
+                             pos=QPoint(section().width() - 3, section().height() // 2))
+            self.assertEqual(section().arrowType(), Qt.ArrowType.RightArrow)
             page.refresh()
             self.assertFalse(section().isChecked())
+            self.assertEqual(section().arrowType(), Qt.ArrowType.RightArrow)
             self.assertTrue(any("Не завершены измерения" in item.text() for item in page.findChildren(QLabel)))
             page.close()
             main.close()
+
+    def test_import_progress_for_small_and_large_batches(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            main = self.window(root)
+            for size, stride in ((50, 1), (51, 8)):
+                for mode in ("files", "reload", "journal"):
+                    with self.subTest(size=size, mode=mode):
+                        paths = [root / f"{i}.xlsx" for i in range(size)]
+                        options = {"reload": ([], {}, True)} if mode == "reload" else {}
+                        if mode == "journal":
+                            options["journal"] = root / "Журнал.xlsm"
+                        thread = ImportThread(paths, main.storage, main, **options)
+                        events = []
+                        thread.progress.connect(lambda done, total: events.append((done, total)))
+                        with patch.object(thread, "input_files", return_value=paths), \
+                                patch.object(thread, "read_journal_protocol", return_value=None), \
+                                patch("arshin_generator.ui.main.paths_to_reload", return_value=paths), \
+                                patch("arshin_generator.ui.main.read_protocol", return_value=None), \
+                                patch("arshin_generator.ui.main.journal_links",
+                                      return_value=[SimpleNamespace(path=path) for path in paths]):
+                            thread.run()
+                        self.assertEqual(events, [(n, size) for n in [*range(0, size, stride), size]])
 
     def test_imports_old_and_new_protocol_formats_into_one_workspace(self):
         from tests.test_named_protocols import named_fixture
@@ -1458,7 +1515,7 @@ class InterfaceTests(unittest.TestCase):
                 self.app.processEvents()
                 for column, horizontal in enumerate((
                     Qt.AlignmentFlag.AlignHCenter, Qt.AlignmentFlag.AlignLeft, Qt.AlignmentFlag.AlignLeft,
-                    Qt.AlignmentFlag.AlignHCenter, Qt.AlignmentFlag.AlignHCenter,
+                    Qt.AlignmentFlag.AlignHCenter, Qt.AlignmentFlag.AlignLeft,
                 )):
                     alignment = horizontal | Qt.AlignmentFlag.AlignVCenter
                     self.assertEqual(model.index(0, column).data(Qt.ItemDataRole.TextAlignmentRole), alignment)

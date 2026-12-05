@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QComboBox, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLineEdit, QScrollArea, QSizePolicy,
-    QToolButton, QVBoxLayout, QWidget,
+    QSizePolicy, QStyle, QStyleOptionToolButton, QStylePainter, QToolButton, QVBoxLayout, QWidget,
 )
 from shiboken6 import isValid
 
@@ -19,9 +19,41 @@ from .common import button, display, fit_window, label, message, table
 from .dialogs import TAGS, field_text
 from .file_tasks import FileTask
 from .pages import Page
+from .style import BORDER, FOCUS, HOVER, SELECTION
 
 SERIES_NUMBER = re.compile(r"([0-9]+)([A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё0-9]*)?")
 SERIAL_PREVIEW_COUNT = 3
+
+
+class SectionHeader(QToolButton):
+    def __init__(self, title):
+        super().__init__()
+        self.setObjectName("protocolSectionHeader")
+        self.setText(title)
+        self.setCheckable(True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.setStyleSheet(f"""
+            QToolButton#protocolSectionHeader {{
+                background: transparent; border: 0; border-top: 1px solid {BORDER};
+                border-radius: 0; padding: 2px 6px; min-height: 0;
+            }}
+            QToolButton#protocolSectionHeader:hover {{ background: {HOVER}; }}
+            QToolButton#protocolSectionHeader:pressed {{ background: {SELECTION}; }}
+            QToolButton#protocolSectionHeader:focus {{ border-top-color: {FOCUS}; }}
+        """)
+
+    def paintEvent(self, event):
+        option = QStyleOptionToolButton()
+        self.initStyleOption(option)
+        background = QStyleOptionToolButton(option)
+        background.text = ""
+        background.features &= ~QStyleOptionToolButton.ToolButtonFeature.Arrow
+        painter = QStylePainter(self)
+        painter.drawComplexControl(QStyle.ComplexControl.CC_ToolButton, background)
+        # Стандартная подпись со стрелкой центрируется внутри выделенной ей области.
+        option.rect.setWidth(min(option.rect.width(), self.sizeHint().width()))
+        painter.drawControl(QStyle.ControlElement.CE_ToolButtonLabel, option)
 
 
 def display_day(value):
@@ -41,14 +73,14 @@ def serial_text(instrument):
 
 def instrument_status(record):
     instrument = record.instrument
+    if instrument.problem_kind == "conclusion":
+        return "Проверьте заключение"
     if instrument.outcome == "pass":
         return TAGS["applicable"]
     if instrument.outcome == "fail":
         return TAGS["inapplicable"]
     if instrument.problem_kind == "invalid" or instrument.problem and not instrument.problem_kind:
         return "Некорректные результаты измерений"
-    if instrument.problem_kind == "conclusion":
-        return "Проверьте заключение"
     if instrument.problem_kind == "incomplete" or record.incomplete_measurements and instrument.elements:
         return "Не завершены измерения"
     return "Сведения ещё не прочитаны"
@@ -317,11 +349,8 @@ class ProtocolPage(Page):
 
     def section(self, parent, title, key):
         state_key = self.protocol.path, key
-        header = QToolButton()
-        header.setText(title)
-        header.setCheckable(True)
-        header.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        parent.addWidget(header, alignment=Qt.AlignmentFlag.AlignLeft)
+        header = SectionHeader(title)
+        parent.addWidget(header)
         body = QWidget()
         box = QVBoxLayout(body)
         box.setContentsMargins(0, 0, 0, 0)
