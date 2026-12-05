@@ -3,7 +3,7 @@ import json
 import logging
 import sqlite3
 
-from PySide6.QtCore import QByteArray, Qt
+from PySide6.QtCore import QByteArray, QEvent, QObject, QTimer, Qt
 from PySide6.QtWidgets import QApplication
 
 
@@ -39,29 +39,84 @@ def restore_geometry(window, storage):
         window.setGeometry(fallback)
 
 
-def restore_columns(header, storage):
+def restore_columns(header, storage, setting, first):
     try:
-        if not (raw := storage.setting(COLUMNS_SETTING)):
-            return False
-        widths = json.loads(raw)
-        if (not isinstance(widths, list) or len(widths) != header.count() - 1 or any(
+        if not (raw := storage.setting(setting)):
+            return None
+        data = json.loads(raw)
+        widths = data.get("widths") if isinstance(data, dict) else data
+        if (not isinstance(widths, list) or len(widths) != header.count() - first or any(
             type(width) is not int or not header.minimumSectionSize() <= width <= header.maximumSectionSize()
             for width in widths
         )):
             raise ValueError("Неверный формат ширины столбцов")
-        for column, width in enumerate(widths, 1):
+        for column, width in enumerate(widths, first):
             header.resizeSection(column, width)
-        return True
+        return data.get("fill") if isinstance(data, dict) else None
     except (ValueError, sqlite3.Error):
         logging.info("Не удалось восстановить ширину столбцов", exc_info=True)
+        return None
+
+
+class AdaptiveColumns(QObject):
+    def __init__(self, view, storage, *, flexible, setting=COLUMNS_SETTING, first=1):
+        super().__init__(view)
+        self.view = view
+        self.header = view.horizontalHeader()
+        self.storage = storage
+        self.setting = setting
+        self.first = first
+        fill = restore_columns(self.header, storage, setting, first)
+        self.preferred = [self.header.sectionSize(i) for i in range(self.header.count())]
+        self.flexible = tuple(flexible)
+        self.fill_column = fill if type(fill) is int and fill in self.flexible else self.flexible[0]
+        self.applying = False
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.fit)
+        view.viewport().installEventFilter(self)
+        self.header.sectionResized.connect(self.resized)
+        self.schedule()
+
+    def save(self):
+        try:
+            data = {"widths": self.preferred[self.first:], "fill": self.fill_column}
+            self.storage.set_setting(self.setting, json.dumps(data))
+        except sqlite3.Error:
+            logging.exception("Не удалось сохранить ширину столбцов")
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+            self.schedule()
         return False
 
+    def schedule(self):
+        self.timer.start(0)
 
-def save_preferences(window, header, storage, maximized):
+    def resized(self, column, old, new):
+        if not self.applying:
+            self.preferred[column] = new
+            if column == self.fill_column:
+                self.fill_column = next(index for index in self.flexible if index != column)
+            self.schedule()
+
+    def fit(self):
+        widths = self.preferred.copy()
+        extra = self.view.viewport().width() - sum(widths)
+        widths[self.fill_column] += max(0, extra)
+        self.applying = True
+        try:
+            for column, width in enumerate(widths):
+                if width != self.header.sectionSize(column):
+                    self.header.resizeSection(column, width)
+        finally:
+            self.applying = False
+
+
+def save_preferences(window, columns, storage, maximized):
     geometry = {"qt": base64.b64encode(bytes(window.saveGeometry())).decode("ascii"), "maximized": maximized}
-    widths = [header.sectionSize(column) for column in range(1, header.count())]
     try:
         storage.set_setting(GEOMETRY_SETTING, json.dumps(geometry))
-        storage.set_setting(COLUMNS_SETTING, json.dumps(widths))
     except sqlite3.Error:
         logging.exception("Не удалось сохранить параметры интерфейса")
+    columns.save()

@@ -8,6 +8,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Event
 from time import perf_counter
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.error import URLError
@@ -18,7 +19,7 @@ from PySide6.QtGui import QColor, QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QFileDialog, QFormLayout, QLabel, QLineEdit, QPushButton, QRadioButton, QStyle,
-    QStyleOptionButton, QTableView, QTreeWidget,
+    QStyleOptionButton, QTableView, QToolButton, QTreeWidget,
 )
 
 from arshin_generator.arshin import (NS, SCHEMA_HASH, Schema, export, format_packets, open_xml, result_element,
@@ -113,6 +114,182 @@ class InterfaceTests(unittest.TestCase):
             QTimer.singleShot(5000, loop.quit)
             loop.exec()
             self.assertFalse(task in (main.thread, main.lookup_thread, main.xml_thread, main.source_open_task))
+
+    def test_journal_adds_only_new_protocols_and_reports_bad_links(self):
+        from tests.test_journal import saved_journal
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            main = self.window(root)
+            first = fixture(root / "Первый.xlsx", "Первый", "001B6")
+            second = fixture(root / "Второй.xlsx", "Второй", "002B6")
+            main.protocols = [first]
+            main.recheck()
+            journal = root / "Журнал.xlsx"
+            saved_journal(journal, [
+                ("Обработан", "Первый", first.path.name), ("Обработан", "Второй", second.path.name),
+                ("Обработан", "Потерян", "Потерян.xlsx"), ("Обработан", "Нет ссылки", ""),
+            ])
+            with patch("arshin_generator.ui.main.QFileDialog.getOpenFileName", return_value=(str(journal), "")):
+                main.journal_btn.click()
+                self.wait_for_import(main)
+                self.assertIs(main.protocols[0], first)
+                self.assertEqual(len(main.protocols), 2)
+                self.assertIn("добавлено: 1 · Уже загружено: 1 · Не найдено: 1", main.journal_status.text())
+                main.journal_btn.click()
+                self.wait_for_import(main)
+                self.assertEqual(len(main.protocols), 2)
+                self.assertIn("добавлено: 0 · Уже загружено: 2", main.journal_status.text())
+            main.close()
+
+    def test_sorting_restores_path_selection_marks_and_saved_type(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            main = self.window(root)
+            high = fixture(root / "П-10.xlsx", "П-10", "005B6", count=10)
+            low = fixture(root / "П-2.xlsx", "П-2", "002B6", count=2)
+            main.protocols = [high, low]
+            main.recheck()
+            main.source.selectRow(0)
+            main.source_model.set_marks({low.path})
+            main.sort_protocols(1)
+            self.assertEqual([p for p, _ in main.source_model.rows], [low, high])
+            self.assertEqual(main.source.currentIndex().row(), 1)
+            self.assertEqual(main.source_model.visible_marks(), {low.path})
+            main.sort_protocols(3)
+            main.sort_protocols(3)
+            self.assertEqual([p for p, _ in main.source_model.rows], [high, low])
+            main.close()
+            reopened = self.window(root)
+            self.assertEqual(reopened.workspace.sort_column, 3)
+            self.assertTrue(reopened.workspace.sort_descending)
+            self.assertEqual([values[2] for _, values in reopened.source_model.rows], ["ТСП/ТСМ"] * 2)
+            self.assertFalse(reopened.can_export)
+            reopened.close()
+
+    def test_protocol_columns_fill_viewport_and_keep_preferences(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            main = self.window(root)
+            main.protocols = [fixture(root / "Книга.xlsx", "Книга", "001B6")]
+            main.recheck()
+            main.show()
+            header = main.source.horizontalHeader()
+            main.resize(1100, 620)
+            self.app.processEvents()
+            self.app.processEvents()
+            self.assertEqual(header.length(), main.source.viewport().width())
+            header.resizeSection(2, 165)
+            header.resizeSection(1, 225)
+            self.app.processEvents()
+            self.assertEqual(header.sectionSize(2), 165)
+            self.assertEqual(header.sectionSize(1), 225)
+            main.close()
+            reopened = self.window(root)
+            self.assertEqual(reopened.protocol_columns.preferred[2], 165)
+            self.assertEqual(reopened.protocol_columns.preferred[1], 225)
+            self.assertEqual(reopened.protocol_columns.fill_column, 4)
+            reopened.close()
+
+    def test_fixed_journal_setting_and_fallback_keep_saved_path(self):
+        from arshin_generator.journal import journal_settings
+        from tests.test_journal import saved_journal
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            main = self.window(root)
+            journal = root / "Журнал.xlsx"
+            book = fixture(root / "Книга.xlsx", "Книга", "001B6")
+            saved_journal(journal, [("Обработан", "Книга", book.path.name)])
+            main.laboratory_settings()
+            settings = main.settings_page
+            settings.fixed_journal.click()
+            settings.journal_path.setText(str(journal))
+            settings.save()
+            self.assertEqual(journal_settings(main.storage), ("fixed", str(journal)))
+            with patch("arshin_generator.ui.main.QFileDialog.getOpenFileName") as choose:
+                main.journal_btn.click()
+                self.wait_for_import(main)
+                choose.assert_not_called()
+            self.assertEqual([p.path for p in main.protocols], [book.path])
+            journal.rename(root / "Резерв.xlsx")
+            with patch("arshin_generator.ui.main.QFileDialog.getOpenFileName", return_value=("", "")) as choose:
+                main.journal_btn.click()
+                self.wait_for_import(main)
+                choose.assert_called_once()
+            self.assertEqual(journal_settings(main.storage), ("fixed", str(journal)))
+            main.close()
+
+    def test_one_output_button_tracks_successful_formats_and_workspaces(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            main = self.window(root)
+            first = fixture(root / "Первая.xlsx", "Первая", "001B6")
+            second = fixture(root / "Вторая.xlsx", "Вторая", "002B6")
+            pdf_folder = root / "PDF"
+            pdf_folder.mkdir()
+            main.storage.set_setting("pdf_folder", str(pdf_folder))
+            plan = SimpleNamespace(ready_only=False, results=[None])
+            exporter = main.workspace.id
+
+            def pdf_batch(items):
+                def render(jobs, *, replace_existing, progress):
+                    progress(jobs[0].source, 1, len(jobs))
+                    return items
+
+                with patch("arshin_generator.ui.pdf.create_pdfs", side_effect=render):
+                    main.pdf.start([first.path, second.path])
+                    self.assertFalse(main.pdf.indicator.isHidden())
+                    loop = QEventLoop()
+                    main.pdf.thread.finished.connect(loop.quit)
+                    QTimer.singleShot(5000, loop.quit)
+                    loop.exec()
+                    self.assertIsNone(main.pdf.thread)
+                    self.assertTrue(main.pdf.indicator.isHidden())
+
+            main.report_saved_xml([root / "Пакет.xml"], False, plan)
+            self.assertEqual(main.pdf.open.toolTip(), str(root))
+            main.activity.update_progress("Чтение протоколов Excel", 2, 5)
+            pdf_batch([PdfResult(first.path, "created"), PdfResult(second.path, "error", "Ошибка второго файла")])
+            self.assertFalse(main.activity.isHidden())
+            main.activity.hide()
+            self.assertEqual(main.pdf.open.toolTip(), str(pdf_folder))
+            self.assertIn("Ошибок: 1", main.pdf.status.text())
+            main.report_saved_xml([root / "Пакет_001.xml", root / "Пакет_002.xml"], False, plan)
+            self.assertEqual(main.pdf.open.toolTip(), str(root))
+            self.assertIn("файлов 2", main.pdf.status.text())
+            pdf_batch([PdfResult(first.path, "error", "Ошибка")])
+            self.assertEqual(main.pdf.open.toolTip(), str(root))
+            self.assertIn("Последнее сохранение — XML", main.pdf.status.text())
+            with patch("arshin_generator.ui.pdf.QDesktopServices.openUrl", return_value=True) as open_url:
+                main.pdf.open.click()
+                self.assertEqual(Path(open_url.call_args.args[0].toLocalFile()), root)
+            main.tabs.new_tab()
+            self.assertTrue(main.pdf.footer.isHidden())
+            main.tabs.bar.setCurrentIndex(main.tabs.index(exporter))
+            self.assertFalse(main.pdf.footer.isHidden())
+            main.close()
+
+    def test_preview_remembers_collapsed_sections_and_explains_measurements(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            main = self.window(root)
+            protocol = fixture(root / "Книга.xlsx", "Книга", "001B6", complete=False)
+            main.protocols = [protocol]
+            main.recheck()
+            page = ProtocolPage(main, protocol)
+            def section():
+                return next(b for b in page.scroll.widget().findChildren(QToolButton)
+                            if b.text() == "Сведения о поверке")
+
+            self.assertEqual(page.instrument_model.rows[0][1][2], "Не завершены измерения")
+            self.assertTrue(section().isChecked())
+            section().click()
+            page.refresh()
+            self.assertFalse(section().isChecked())
+            self.assertTrue(any("Не завершены измерения" in item.text() for item in page.findChildren(QLabel)))
+            page.close()
+            main.close()
 
     def test_imports_old_and_new_protocol_formats_into_one_workspace(self):
         from tests.test_named_protocols import named_fixture
@@ -214,7 +391,8 @@ class InterfaceTests(unittest.TestCase):
             self.assertIn("Приборов: 25 · Пригодны: 25 · Непригодны: 0", texts)
             self.assertIn("009W6–033W6 (25 приборов)", texts)
             self.assertNotIn("Причины непригодности", texts)
-            self.assertIn("Средства поверки: проверено 7 из 7", texts)
+            self.assertIn("Средства поверки: проверено 7 из 7",
+                          [button.text() for button in overview.findChildren(QToolButton)])
             self.assertEqual(set(overview.equipment_models), {"mieta", "mis"})
             self.assertEqual(overview.instrument_model.rowCount(), 3)
             overview.serial_toggle.click()
@@ -232,7 +410,8 @@ class InterfaceTests(unittest.TestCase):
                 self.wait_for_import(main)
                 self.assertEqual(dialog.call_args.args[0].name, "СИ-Экспорт_П-Т1-з2-1260-26.xml")
                 prompt.assert_not_called()
-            self.assertEqual(main.notice.text(), f"XML сохранён: 25 записей\n{file}")
+            self.assertEqual(main.pdf.status.text(), f"XML сохранён: 25 записей · файлов 1 · {file.name}")
+            self.assertEqual(main.pdf.open.toolTip(), str(file.parent))
             root, issues, _ = open_xml(file, main.schema)
             self.assertFalse(issues)
             self.assertEqual([signature(r) for r in root], [signature(result_element(r)) for r in main.results])
@@ -482,7 +661,8 @@ class InterfaceTests(unittest.TestCase):
             self.assertIn("Оборудование!D5", excel)
             self.assertIn("Срок поверки средства истёк", registry)
             self.assertIn("с неверными или неполными реквизитами не проверены", registry)
-            self.assertIn("Средства поверки: проверено 1 из 4", labels)
+            self.assertIn("Средства поверки: проверено 1 из 4",
+                          [button.text() for button in dialog.findChildren(QToolButton)])
             self.assertEqual([row[-1] for _, row in dialog.equipment_models["mis"].rows],
                              ["Нет корректных реквизитов", "Срок истёк"])
             self.assertEqual(dialog.equipment_models["mieta"].rows[0][1][-1], "Проверено")
@@ -529,7 +709,8 @@ class InterfaceTests(unittest.TestCase):
             dialog = ProtocolPage(main)
             texts = "\n".join(widget.text() for widget in dialog.scroll.widget().findChildren(QLabel))
             self.assertIn("нужен корректный регистрационный номер из Excel", texts)
-            self.assertIn("Средства поверки: проверено 1 из 1", texts)
+            self.assertIn("Средства поверки: проверено 1 из 1",
+                          [button.text() for button in dialog.findChildren(QToolButton)])
             self.assertNotIn("Сведения ФИФ ОЕИ подтверждены", texts)
             dialog.close()
 
@@ -566,7 +747,8 @@ class InterfaceTests(unittest.TestCase):
             self.assertIn("Нет результатов измерений", texts)
             self.assertIn("Не указан владелец СИ", texts)
             self.assertIn("Сведения ФИФ ОЕИ подтверждены", texts)
-            self.assertIn("Средства поверки: проверено 1 из 1", texts)
+            self.assertIn("Средства поверки: проверено 1 из 1",
+                          [button.text() for button in dialog.findChildren(QToolButton)])
             self.assertIsNone(dialog.instrument_model)
             dialog.close()
 
@@ -668,7 +850,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertTrue(main.export_btn.isEnabled())
             QTest.mouseClick(header, Qt.MouseButton.LeftButton)
             main.remove_btn.click()
-            self.assertIn("Протоколов 0", main.summary.text())
+            self.assertIn("Протоколов: 0", main.summary.text())
             self.assertFalse(main.remove_btn.isEnabled())
             self.assertFalse(main.export_all_action.isEnabled())
             self.assertTrue(all(protocol.path.is_file() for protocol in (first, second, third)))
@@ -701,7 +883,8 @@ class InterfaceTests(unittest.TestCase):
             self.assertFalse(main.can_export)
             dialog = ProtocolPage(main, p)
             texts = "\n".join(label.text() for label in dialog.findChildren(QLabel))
-            self.assertIn("Средства поверки: проверено 0 из 1", texts)
+            self.assertIn("Средства поверки: проверено 0 из 1",
+                          [button.text() for button in dialog.findChildren(QToolButton)])
             self.assertIn("Проверьте связь с ФИФ ОЕИ и нажмите «Перепроверить»", texts)
             self.assertIn("Ошибок в протоколе Excel не обнаружено", texts)
             self.assertNotIn("Сведения ФИФ ОЕИ подтверждены", texts)
@@ -724,7 +907,8 @@ class InterfaceTests(unittest.TestCase):
             self.assertIn("Приборов: 25 · Пригодны: 0 · Непригодны: 0 · Проблемных: 25", detail)
             self.assertIn("Проверка протокола Excel", detail)
             self.assertNotIn("Готов к выгрузке", detail)
-            self.assertIn("Средства поверки: проверено 8 из 8", detail)
+            self.assertIn("Средства поверки: проверено 8 из 8",
+                          [button.text() for button in dialog.findChildren(QToolButton)])
             self.assertIn("и ещё 21", detail)
             self.assertEqual(dialog.findChildren(QLineEdit), [dialog.year_input])
             dialog.close()
@@ -1377,7 +1561,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertTrue(main.pdf.action.isEnabled())
             self.assertFalse(main.can_export)
             self.assertEqual(main.source_model.rows[0][1][-1], "Готов")
-            self.assertEqual(main.summary.text(), "Протоколов 8  ·  Приборов 8  ·  Готово 1")
+            self.assertEqual(main.summary.text(), "Протоколов: 8  ·  Приборов: 8  ·  Готово СИ: 1")
             self.assertFalse(any("mi_number=001" in url for url in server.calls - initial))
             dialog = ProtocolPage(main, main.protocols[-1])
             texts = "\n".join(label.text() for label in dialog.scroll.widget().findChildren(QLabel))
@@ -1643,7 +1827,8 @@ class InterfaceTests(unittest.TestCase):
             self.assertEqual(main.output_folder(), previous)
 
             def configure(form):
-                manual, auto = form.findChildren(QRadioButton)
+                auto = form.automatic
+                manual = auto.group().buttons()[0]
                 self.assertTrue(manual.isChecked())
                 choose = next(widget for widget in form.findChildren(QPushButton) if widget.text() == "Обзор…")
                 self.assertFalse(choose.isEnabled())
@@ -1669,7 +1854,8 @@ class InterfaceTests(unittest.TestCase):
                 self.assertEqual(db.execute("select count(*) from audit").fetchone()[0], 0)
 
             def switch_to_manual(form):
-                manual, auto = form.findChildren(QRadioButton)
+                auto = form.automatic
+                manual = auto.group().buttons()[0]
                 self.assertTrue(auto.isChecked())
                 manual.click()
                 form.save()
@@ -1690,7 +1876,7 @@ class InterfaceTests(unittest.TestCase):
             self.wait_for_import(main)
             self.assertTrue(main.can_export)
             self.assertEqual(sum(server.calls.values()), 3)
-            self.assertEqual(main.summary.text(), "Протоколов 1  ·  Приборов 1  ·  Готово 1")
+            self.assertEqual(main.summary.text(), "Протоколов: 1  ·  Приборов: 1  ·  Готово СИ: 1")
 
             def open_settings(form):
                 self.assertEqual(sum(server.calls.values()), 3)
@@ -1726,7 +1912,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertIn("Данные ФИФ ОЕИ не обновлены", main.notice.text())
             self.assertIn("Не удалось проверить: 2", main.notice.text())
             self.assertFalse(main.can_export)
-            self.assertEqual(main.summary.text(), "Протоколов 1  ·  Приборов 1  ·  Готово 0")
+            self.assertEqual(main.summary.text(), "Протоколов: 1  ·  Приборов: 1  ·  Готово СИ: 0")
             self.assertEqual(previous, [tuple(row) for row in storage.registry_cache(0, session.wall_clock())])
             main.show()
             self.app.processEvents()
@@ -1748,10 +1934,10 @@ class InterfaceTests(unittest.TestCase):
             main = self.window(Path(directory))
             main.show()
             split_buttons = (main.add_btn, main.recheck_btn, main.export_btn, main.pdf.button)
-            labels = [control.action for control in split_buttons] + [main.remove_btn]
-            left = (main.add_btn, main.remove_btn, main.recheck_btn)
+            labels = [control.action for control in split_buttons] + [main.remove_btn, main.journal_btn]
+            left = (main.add_btn, main.journal_btn, main.remove_btn, main.recheck_btn)
             right = (main.export_btn, main.pdf.button)
-            for width, wrapped in ((900, False), (main.minimumWidth(), True), (1000, False)):
+            for width, wrapped in ((900, True), (main.minimumWidth(), True), (1100, False)):
                 with self.subTest(width=width):
                     main.resize(width, 550)
                     self.app.processEvents()
@@ -1846,7 +2032,7 @@ class InterfaceTests(unittest.TestCase):
                 choose.assert_called_once()
             self.assertEqual(main.storage.setting("pdf_folder"), "")
             self.assertTrue(main.pdf.action.isEnabled())
-            self.assertEqual(notices, ["Создаётся PDF: Выбранный.xlsx (1 из 1)"])
+            self.assertEqual(notices, ["Создание PDF… 0 из 1"])
             self.assertIn("Создано PDF: 1", main.pdf.status.text())
             self.assertFalse(main.pdf.open.isHidden())
 
@@ -1908,7 +2094,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertEqual(old_path.read_bytes(), b"existing file")
             self.assertEqual(len(main.storage.history()), 2)
             self.assertEqual(main.output_folder(), manual)
-            self.assertIn("СИ-Экспорт_ТЕСТ-1_3.xml", main.notice.text())
+            self.assertIn("СИ-Экспорт_ТЕСТ-1_3.xml", main.pdf.status.text())
 
     def test_automatic_split_reserves_all_parts_and_retries_atomic_collision(self):
         with TemporaryDirectory() as directory:
@@ -1945,8 +2131,8 @@ class InterfaceTests(unittest.TestCase):
                 root, issues, _ = open_xml(path / filename, main.schema)
                 self.assertEqual(len(root), 1)
                 self.assertFalse(issues)
-            self.assertIn("файлов 2", main.notice.text())
-            self.assertIn(str(path), main.notice.text())
+            self.assertIn("файлов 2", main.pdf.status.text())
+            self.assertEqual(main.pdf.open.toolTip(), str(path))
 
     def test_automatic_folder_fallback_is_explicit_and_does_not_change_settings(self):
         for failure in ("missing", "no_space", "permission"):

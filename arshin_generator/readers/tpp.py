@@ -81,36 +81,44 @@ def _instrument(index, serial, tables, report, points, primary):
     values = tuple(tuple(row[1:11]) for row in active)
     saved = _outcome(report[conclusion][7], r"^(не\s+)?удовлетворяет\b")
     problem = ""
+    problem_kind = ""
     outcome = ""
     complete = all(number(value) for row in values for value in row)
     stability = ()
     if tables[first][0] != serial or report[conclusion][4] != serial:
         problem = "Номер прибора отличается от списка партии. Проверьте заводские номера в Excel."
+        problem_kind = "invalid"
     elif not complete:
         if any(value not in (None, "", "-", "–", "—") and not number(value) for row in values for value in row):
             problem = "Некорректные результаты измерений. Проверьте значения на листе «Таблицы»."
+            problem_kind = "invalid"
         else:
             problem = "Не завершены измерения. " + MEASUREMENT_HINT
+            problem_kind = "incomplete"
     elif any(row[8] < 0 or row[9] < 0 for row in values):
         problem = "Указан отрицательный допуск. Проверьте измерения на листе «Таблицы»."
+        problem_kind = "invalid"
     else:
         stability, consistent = _stability(active, primary)
         if not consistent:
             complete = False
             problem = "Результат проверки нестабильности отсутствует или неверен. Проверьте измерения на листе «Таблицы»."
+            problem_kind = "invalid"
         else:
             # В заключении шаблона сравниваются отклонение и допуск в мВ (H и J).
             failed = any(abs(row[6]) > row[8] for row in values) or bool(stability and stability[0] > stability[1])
             measured = "fail" if failed else "pass"
             if not saved:
                 problem = "Не указано заключение о пригодности. Проверьте лист «Отчёт»."
+                problem_kind = "conclusion"
             elif saved != measured:
                 problem = "Результаты измерений не соответствуют заключению. Проверьте измерения и лист «Отчёт»."
+                problem_kind = "conclusion"
             else:
                 outcome = measured
     reading = ElementReading(1, {"pass": PASS, "fail": FAIL}.get(saved, ""), complete, source,
                              (values, stability) if complete else ())
-    return Instrument(serial, serial, source, (reading,), problem, outcome)
+    return Instrument(serial, serial, source, (reading,), problem, outcome, problem_kind)
 
 
 def read(book, protocol):

@@ -37,8 +37,13 @@ class Workspace:
     selected: Path | None = None
     scroll: tuple[int, int] = (0, 0)
     notice: str = ""
+    journal_report: tuple | None = None
+    saved_output: tuple[Path, str] | None = None
+    output_result: str = ""
     query: str = ""
     status_filter: str = ""
+    sort_column: int | None = None
+    sort_descending: bool = False
     search_index: dict[int, tuple[Protocol, str]] = field(default_factory=dict, repr=False)
     file_issues: dict = field(default_factory=dict)
     results: list[Result] = field(default_factory=list)
@@ -112,8 +117,9 @@ class Workspace:
 def session_data(workspaces, active):
     return {"version": SESSION_VERSION, "active": active, "tabs": [
         {"id": tab.id, "title": tab.title, "selected": str(tab.selected) if tab.selected else None,
-         "scroll": list(tab.scroll), "protocols": [
-             {"path": str(p.path), "number": p.number, "declared": p.declared, "marked": p.path in tab.marks}
+         "scroll": list(tab.scroll), "sort": [tab.sort_column, tab.sort_descending], "protocols": [
+             {"path": str(p.path), "number": p.number, "declared": p.declared, "marked": p.path in tab.marks,
+              "reader": p.reader, "reader_name": p.reader_name}
              for p in tab.protocols]}
         for tab in workspaces]}
 
@@ -132,6 +138,10 @@ def restore_session(raw):
                 or not isinstance(title, str) or not title.strip() or not isinstance(saved.get("protocols"), list)):
             raise ValueError("Недопустимые реквизиты вкладки в рабочей сессии.")
         tab = Workspace(title, identifier)
+        sort = saved.get("sort")
+        if (isinstance(sort, list) and len(sort) == 2 and type(sort[0]) is int
+                and 1 <= sort[0] <= 4 and type(sort[1]) is bool):
+            tab.sort_column, tab.sort_descending = sort
         tabs[identifier] = tab
         paths = {}
         for item in saved["protocols"]:
@@ -144,7 +154,10 @@ def restore_session(raw):
                     or type(item.get("marked")) is not bool):
                 raise ValueError("Недопустимые или повторные реквизиты протокола рабочей сессии.")
             paths[path] = None
-            tab.protocols.append(Protocol(path, "", number=number, declared=declared, restore_pending=True))
+            reader, reader_name = item.get("reader"), item.get("reader_name")
+            tab.protocols.append(Protocol(path, "", number=number, declared=declared, restore_pending=True,
+                                          reader=reader if isinstance(reader, str) else "",
+                                          reader_name=reader_name if isinstance(reader_name, str) else ""))
             if item["marked"]:
                 tab.marks.add(path)
         selected, scroll = saved.get("selected"), saved.get("scroll", [0, 0])

@@ -139,7 +139,7 @@ class RegistrySession:
                 logging.exception("Не удалось сохранить кеш ФИФ ОЕИ")
         return len(verified), len(equipment) + len(types) - len(verified)
 
-    def check(self, requests, numbers, cancelled=lambda: False, *, force=False):
+    def check(self, requests, numbers, cancelled=lambda: False, *, force=False, progress=None):
         logging.info("Начат цикл ФИФ ОЕИ: типов=%d, средств=%d, принудительно=%s, после сбоя=%s",
                      len(numbers), len(requests), force, self.recovering)
         cycle = RegistryCycle(cancelled, retry_until=self.retry_until, wall_clock=self.wall_clock,
@@ -197,8 +197,18 @@ class RegistrySession:
 
         with ThreadPoolExecutor(max_workers=2) as workers:
             types = {number: workers.submit(find_type, number) for number in sorted(numbers)}
-            equipment = dict(zip(requests, workers.map(find_equipment, requests.values())))
-            checked_types = {number: future.result() for number, future in types.items()}
+            pending_equipment = workers.map(find_equipment, requests.values())
+            total = len(types) + len(requests)
+            checked_types = {}
+            for done, (number, future) in enumerate(types.items(), 1):
+                checked_types[number] = future.result()
+                if progress and (done % 8 == 0 or done == total):
+                    progress(done, total)
+            equipment = {}
+            for done, (key, result) in enumerate(zip(requests, pending_equipment), len(types) + 1):
+                equipment[key] = result
+                if progress and (done % 8 == 0 or done == total):
+                    progress(done, total)
         for number, result in checked_types.items():
             if not result.paused:
                 logging.info("Сверка типа: номер=%s, результат=%s, повтор=%s",

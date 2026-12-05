@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QComboBox, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLineEdit, QScrollArea, QSizePolicy,
-    QVBoxLayout, QWidget,
+    QToolButton, QVBoxLayout, QWidget,
 )
 from shiboken6 import isValid
 
@@ -37,6 +37,21 @@ def examples(serials, limit=4):
 
 def serial_text(instrument):
     return instrument.serial or (instrument.raw if instrument.elements else "")
+
+
+def instrument_status(record):
+    instrument = record.instrument
+    if instrument.outcome == "pass":
+        return TAGS["applicable"]
+    if instrument.outcome == "fail":
+        return TAGS["inapplicable"]
+    if instrument.problem_kind == "invalid" or instrument.problem and not instrument.problem_kind:
+        return "Некорректные результаты измерений"
+    if instrument.problem_kind == "conclusion":
+        return "Проверьте заключение"
+    if instrument.problem_kind == "incomplete" or record.incomplete_measurements and instrument.elements:
+        return "Не завершены измерения"
+    return "Сведения ещё не прочитаны"
 
 
 def serial_summary(serials):
@@ -124,6 +139,7 @@ class ProtocolPage(Page):
         self.setMinimumWidth(min(510, self.screen().availableGeometry().width() - 24))
         fit_window(self, 835, 600)
         self.protocol = None
+        self.expanded_sections = {}
         self.serial_toggle = None
         self.year_selector = self.year_input = None
         layout = QVBoxLayout(self)
@@ -214,6 +230,7 @@ class ProtocolPage(Page):
                 if not protocol.error:
                     box.addWidget(label("Ниже показаны данные предыдущего чтения файла."))
             elif protocol.restore_pending:
+                box.addWidget(label(state))
                 box.addWidget(label("Показаны предварительные сведения из сохранённой сессии."))
             elif self.window.workspace is self.workspace and self.window.busy:
                 box.addWidget(label("Проверяем сведения…"))
@@ -223,6 +240,8 @@ class ProtocolPage(Page):
                 box.addWidget(label(state))
                 box.addWidget(label("Проверьте связь с ФИФ ОЕИ и нажмите «Перепроверить»." if state == UNVERIFIED
                                     else "Сведения ФИФ ОЕИ будут проверены перед выгрузкой."))
+            else:
+                box.addWidget(label(state))
             self.show_issues(box, protocol)
             if not protocol.error and not protocol.restore_pending:
                 values = [result_values(record) for record in self.records]
@@ -267,7 +286,7 @@ class ProtocolPage(Page):
             headers += (TAGS["stickerNum"],)
         rows = []
         for record, value in zip(self.records, values):
-            outcome = TAGS["applicable"] if "signPass" in value else TAGS["inapplicable"] if "reasons" in value else ""
+            outcome = instrument_status(record)
             row = (value["manufactureNum"], value.get("manufactureYear"), outcome)
             if sticker_column:
                 row += (value.get("stickerNum"),)
@@ -296,8 +315,31 @@ class ProtocolPage(Page):
             toggle.toggled.connect(show_all)
         self.show_year_editor(box, protocol, target, draft)
 
+    def section(self, parent, title, key):
+        state_key = self.protocol.path, key
+        header = QToolButton()
+        header.setText(title)
+        header.setCheckable(True)
+        header.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        parent.addWidget(header, alignment=Qt.AlignmentFlag.AlignLeft)
+        body = QWidget()
+        box = QVBoxLayout(body)
+        box.setContentsMargins(0, 0, 0, 0)
+        parent.addWidget(body)
+
+        def display(expanded):
+            self.expanded_sections[state_key] = expanded
+            header.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
+            body.setVisible(expanded)
+
+        expanded = self.expanded_sections.get(state_key, True)
+        header.setChecked(expanded)
+        display(expanded)
+        header.toggled.connect(display)
+        return box
+
     def show_verification(self, box, values):
-        box.addWidget(section_label("Сведения о поверке"))
+        box = self.section(box, "Сведения о поверке", "verification")
         fields = values[0]
         show_fields(box, ((TAGS[tag], display_day(fields[tag]) if tag == "vrfDate" else field_text(tag, fields[tag]))
                           for tag in ("signCipher", "miOwner", "vrfDate", "docTitle", "type", "calibration", "metrologist")
@@ -318,7 +360,7 @@ class ProtocolPage(Page):
         assessment = self.workspace.registry_assessments[id(protocol)]
         resolutions = assessment.resolutions
         checked = sum(bool(resolutions.get(item)) for item in protocol.equipment)
-        box.addWidget(section_label(f"Средства поверки: проверено {checked} из {len(protocol.equipment)}"))
+        box = self.section(box, f"Средства поверки: проверено {checked} из {len(protocol.equipment)}", "equipment")
         grouped = {}
         for item in protocol.equipment:
             if entries := resolutions.get(item):
@@ -350,10 +392,12 @@ class ProtocolPage(Page):
         has_conditions = any(values.get(tag) for tag in condition_tags)
         if not has_conditions and not any(tag in values for tag in other_tags):
             return
-        box.addWidget(section_label("Прочие сведения"))
         if has_conditions:
-            box.addWidget(label(TAGS["conditions"]))
-            show_fields(box, ((TAGS[tag], values.get(tag)) for tag in condition_tags))
+            conditions = self.section(box, TAGS["conditions"], "conditions")
+            show_fields(conditions, ((TAGS[tag], values.get(tag)) for tag in condition_tags))
+        if not any(tag in values for tag in other_tags):
+            return
+        box = self.section(box, "Прочие сведения", "other")
         show_fields(box, ((TAGS["structure"], values.get("structure")),
                           (TAGS["brief_procedure"], True if "characteristics" in values else None),
                           (TAGS["characteristics"], values.get("characteristics")),

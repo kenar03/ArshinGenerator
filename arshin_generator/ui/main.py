@@ -3,6 +3,7 @@ from datetime import date
 from getpass import getuser
 import logging
 from math import ceil
+from os.path import normcase
 from pathlib import Path
 import re
 import sqlite3
@@ -10,31 +11,33 @@ import sqlite3
 from PySide6.QtCore import QEvent, QModelIndex, QSignalBlocker, QStandardPaths, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QBoxLayout, QFrame, QComboBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLineEdit, QMainWindow,
-    QVBoxLayout, QWidget,
+    QBoxLayout, QComboBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLineEdit, QMainWindow,
+    QPlainTextEdit, QVBoxLayout, QWidget,
 )
 
 from .. import APP_NAME
 from ..arshin import RollbackError, automatic_paths, export, format_packets, split_paths
 from ..domain import CHECKING, CORRECTION, READY, RECHECK, UNVERIFIED
 from ..export_plan import ExportPlan
+from ..journal import FILE_FILTER, journal_file_problem, journal_links, journal_settings
 from ..readers import EXTENSIONS, read_protocol
 from ..registry import resolve_many
-from ..source_files import (CHANGED, SOURCE_MESSAGES, StaleSources, absolute_path, check_content, check_stamps,
+from ..source_files import (CHANGED, SOURCE_MESSAGES, UNAVAILABLE, StaleSources, absolute_path, check_content, check_stamps,
                             paths_to_reload)
 from ..verification import RegistrySession
 from .common import apply_dialog_icon, button, fit_window, label, message, selected, table
 from .export_history import HistoryPage
-from .pages import PageStack, on_enter
+from .pages import Page, PageStack, on_enter
+from .operation_progress import OperationProgress
 from .file_tasks import FileTask
 from .export_confirmation import confirm_export_plan, confirm_repeat_export
-from .protocol_list import STATUS_FILTERS, ProtocolCheckDelegate, ProtocolHeader, ProtocolTableModel
+from .protocol_list import STATUS_FILTERS, ProtocolCheckDelegate, ProtocolHeader, ProtocolStatusDelegate, ProtocolTableModel
 from .protocols import ProtocolPage
 from .pdf import PdfControls
 from .split_button import SplitButton
 from .workflow import SettingsPage
 from .workspace_tabs import WorkspaceTabs
-from .window_preferences import restore_columns, restore_geometry, save_preferences
+from .window_preferences import AdaptiveColumns, restore_geometry, save_preferences
 
 class RegistryExpired(Exception):
     pass
@@ -42,8 +45,9 @@ class RegistryExpired(Exception):
 
 class ImportThread(QThread):
     imported = Signal(object)
+    progress = Signal(int, int)
 
-    def __init__(self, paths, storage, parent, *, reload=None):
+    def __init__(self, paths, storage, parent, *, reload=None, journal=None, journal_fallback=False):
         super().__init__(parent)
         self.paths = paths
         self.storage = storage
@@ -54,6 +58,12 @@ class ImportThread(QThread):
         self.reload = reload
         self.reread = 0
         self.read_protocols = []
+        self.journal = journal
+        self.journal_fallback = journal_fallback
+        self.journal_failed = False
+        self.journal_issues = []
+        self.duplicates = 0
+        self.existing_paths = {normcase(str(p.path)) for p in parent.protocols} if journal else set()
 
     def run(self):
         protocols = self.read_protocols
@@ -64,20 +74,36 @@ class ImportThread(QThread):
             self.reread = len(paths)
             logging.info("Перепроверка Excel (%s): перечитываем=%d, неизменённых=%d",
                          "полная" if full else "выборочная", self.reread, len(existing) - self.reread)
+        elif self.journal:
+            try:
+                links = journal_links(self.journal)
+            except Exception:
+                logging.exception("Не удалось прочитать журнал поверок")
+                self.journal_failed = True
+                return
+            paths = [link.path for link in links]
         else:
             paths = self.input_files()
             if not paths:
                 self.no_files = True
                 return
-        for path in paths:
-            protocol = read_protocol(path)
+        self.progress.emit(0, len(paths))
+        for index, path in enumerate(paths):
+            if self.journal:
+                protocol = self.read_journal_protocol(links[index])
+            else:
+                protocol = read_protocol(path)
+            if index % 8 == 7 or index + 1 == len(paths):
+                self.progress.emit(index + 1, len(paths))
+            if protocol is None:
+                continue
             protocols.append(protocol)
             logging.info("%s Excel [%s]: формат=%s, приборы=%d, средства=%d, результат=%s",
                          "Повторное чтение" if self.reload else "Импорт", protocol.digest[:12] or "без снимка",
                          protocol.reader or "не определён", len(protocol.instruments), len(protocol.equipment),
                          protocol.error or "прочитан сохранённый файл")
         try:
-            if not self.reload:
+            if not self.reload and not self.journal:
                 self.storage.set_setting("input_folder", str(paths[0].parent))
             if protocols:
                 self.storage.record_imports(protocols)
@@ -86,6 +112,34 @@ class ImportThread(QThread):
             logging.exception("Ошибка записи истории импорта")
             return
         self.imported.emit(protocols)
+
+    def read_journal_protocol(self, link):
+        path = link.path
+        shown = str(path or link.target or "Ссылка отсутствует")
+        problem = "Неверная ссылка" if link.target else "Нет ссылки"
+        if path is not None:
+            path = absolute_path(path)
+            key = normcase(str(path))
+            if key in self.existing_paths:
+                self.duplicates += 1
+                return None
+            try:
+                path.stat()
+            except OSError as exc:
+                problem = journal_file_problem(exc)
+            else:
+                protocol = read_protocol(path)
+                if not protocol.error:
+                    self.existing_paths.add(key)
+                    return protocol
+                problem = "Нет доступа" if protocol.source_problem == UNAVAILABLE else "Ошибка чтения"
+                if protocol.source_problem == UNAVAILABLE:
+                    try:
+                        path.stat()
+                    except OSError as exc:
+                        problem = journal_file_problem(exc)
+        self.journal_issues.append((problem, link.number, shown))
+        return None
 
     def input_files(self):
         files = []
@@ -104,6 +158,7 @@ class ImportThread(QThread):
 
 class RegistryCheckThread(QThread):
     assessed = Signal(object)
+    progress = Signal(int, int)
 
     def __init__(self, session, requests, type_numbers, parent, *, force=False):
         super().__init__(parent)
@@ -116,7 +171,8 @@ class RegistryCheckThread(QThread):
         self.workspace_id = parent.workspace.id
 
     def run(self):
-        lookups, types = self.session.check(self.requests, self.type_numbers, self.isInterruptionRequested, force=self.force)
+        lookups, types = self.session.check(self.requests, self.type_numbers, self.isInterruptionRequested,
+                                            force=self.force, progress=self.progress.emit)
         verified = {}
         for key, lookup in lookups.items():
             item, day = self.requests[key]
@@ -159,8 +215,6 @@ class MainWindow(QMainWindow):
         self.registry_report = None
         self.reload_notice_pending = None
         self.window_was_maximized = False
-        self.protocol_width_automatic = False
-        self.fitting_protocol_column = False
         self.expiry_timer = QTimer(self)
         self.expiry_timer.setSingleShot(True)
         self.expiry_timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -188,6 +242,8 @@ class MainWindow(QMainWindow):
         layout.addLayout(header)
         self.pages = PageStack()
         layout.addWidget(self.pages)
+        self.activity = OperationProgress()
+        layout.addWidget(self.activity)
         self.protocol_page = QWidget()
         self.pages.add_root(self.protocol_page)
         layout = QVBoxLayout(self.protocol_page)
@@ -196,9 +252,7 @@ class MainWindow(QMainWindow):
         tab_strip = QVBoxLayout()
         tab_strip.setSpacing(0)
         tab_strip.addLayout(self.tabs.layout)
-        self.tab_line = QFrame()
-        self.tab_line.setObjectName("tabLine")
-        self.tab_line.setFixedHeight(1)
+        self.tab_line = self.tabs.line
         tab_strip.addWidget(self.tab_line)
         layout.addLayout(tab_strip)
 
@@ -208,6 +262,8 @@ class MainWindow(QMainWindow):
         self.add_btn = SplitButton("Добавить протоколы", self.pick_files)
         self.add_btn.menu().addAction("Выбрать папку…", self.pick_folder)
         self.file_actions.addWidget(self.add_btn)
+        self.journal_btn = button("Из журнала", self.pick_journal)
+        self.file_actions.addWidget(self.journal_btn)
         self.remove_btn = button("Удалить выбранные", self.remove_protocols)
         self.file_actions.addWidget(self.remove_btn)
         self.recheck_btn = SplitButton("Перепроверить", lambda: self.reload_protocols())
@@ -223,6 +279,7 @@ class MainWindow(QMainWindow):
         self.export_actions.addStretch()
         self.export_actions.addWidget(self.export_btn)
         self.pdf = PdfControls(self)
+        central.layout().addWidget(self.pdf.indicator)
         self.export_actions.addWidget(self.pdf.button)
         self.action_bar.setSpacing(14)
         self.action_bar.addLayout(self.file_actions)
@@ -253,9 +310,12 @@ class MainWindow(QMainWindow):
                                                header_class=ProtocolHeader)
         self.source.setWordWrap(False)
         self.source.setItemDelegateForColumn(0, ProtocolCheckDelegate(self.source))
+        self.source.setItemDelegateForColumn(4, ProtocolStatusDelegate(self.source))
         sizes = self.source.horizontalHeader()
         sizes.setStretchLastSection(False)
         sizes.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        sizes.setSectionsClickable(True)
+        sizes.sectionClicked.connect(self.sort_protocols)
         sizes.select_all.clicked.connect(self.source_model.set_all_checked)
         self.source_model.marks_changed.connect(self.changed_marks)
         self.source.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -272,15 +332,20 @@ class MainWindow(QMainWindow):
         footer.addWidget(self.notice, 1)
         footer.addWidget(self.summary, alignment=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom)
         layout.addLayout(footer)
+        journal_row = QHBoxLayout()
+        self.journal_status = label("")
+        self.journal_details = button("Подробности…", self.show_journal_details)
+        journal_row.addWidget(self.journal_status, 1)
+        journal_row.addWidget(self.journal_details)
+        layout.addLayout(journal_row)
         layout.addWidget(self.pdf.footer)
         QShortcut(QKeySequence("Ctrl+O"), self.protocol_page, activated=self.pick_files,
                   context=Qt.ShortcutContext.WidgetWithChildrenShortcut)
         QShortcut(QKeySequence(Qt.Key.Key_Delete), self.source, activated=self.remove_protocols,
                   context=Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self.protocol_width_automatic = not restore_columns(sizes, self.storage)
-        sizes.sectionResized.connect(self.protocol_column_resized)
+        sizes.resizeSection(1, 150)
+        self.protocol_columns = AdaptiveColumns(self.source, self.storage, flexible=(1, 4))
         restore_geometry(self, self.storage)
-        self.fit_protocol_column()
         self.window_was_maximized = self.isMaximized()
         self.recheck(restore_view=True)
 
@@ -317,21 +382,6 @@ class MainWindow(QMainWindow):
                   + margins.left() + margins.right() + self.action_bar.spacing())
         direction = QBoxLayout.Direction.LeftToRight if event.size().width() >= needed else QBoxLayout.Direction.TopToBottom
         self.action_bar.setDirection(direction)
-        self.fit_protocol_column()
-
-    def fit_protocol_column(self):
-        if self.protocol_width_automatic:
-            header = self.source.horizontalHeader()
-            others = sum(header.sectionSize(i) for i in (0, 2, 3, 4))
-            self.fitting_protocol_column = True
-            try:
-                header.resizeSection(1, max(150, self.width() - others - 50))
-            finally:
-                self.fitting_protocol_column = False
-
-    def protocol_column_resized(self, column, _old, _new):
-        if column == 1 and not self.fitting_protocol_column:
-            self.protocol_width_automatic = False
 
     def closeEvent(self, event):
         if self.pdf.busy:
@@ -352,7 +402,7 @@ class MainWindow(QMainWindow):
             if self.history_page is not None:
                 self.history_page.shutdown()
             self.tabs.save()
-            save_preferences(self, self.source.horizontalHeader(), self.storage,
+            save_preferences(self, self.protocol_columns, self.storage,
                              self.window_was_maximized if self.isMinimized() else self.isMaximized())
             super().closeEvent(event)
 
@@ -397,13 +447,53 @@ class MainWindow(QMainWindow):
         if self.workspace.protocols and not self.busy:
             self.start_import((), reload=(tuple(self.workspace.protocols), self.workspace.file_issues.copy(), full))
 
-    def start_import(self, paths, *, reload=None):
-        self.set_notice("Проверяем сохранённые книги Excel…" if reload else "Читаем протоколы…")
-        self.thread = ImportThread(paths, self.storage, self, reload=reload)
+    def pick_journal(self, *, manual=False):
+        if self.busy:
+            return
+        mode, saved = journal_settings(self.storage)
+        fixed = not manual and mode == "fixed" and bool(saved)
+        if fixed:
+            path = saved
+        else:
+            path, _ = QFileDialog.getOpenFileName(self, "Выберите журнал поверок", saved, FILE_FILTER)
+        if path:
+            self.workspace.journal_report = None
+            self.start_import((), journal=absolute_path(path), journal_fallback=fixed)
+
+    def show_journal_details(self):
+        if not self.workspace.journal_report:
+            return
+        summary, issues = self.workspace.journal_report
+        self.show_operation_details(summary, "\n\n".join(f"{kind} · {number}\n{path}" for kind, number, path in issues))
+
+    def show_operation_details(self, title, text):
+        page = Page()
+        layout = QVBoxLayout(page)
+        layout.addWidget(label(title, "heading"))
+        detail = QPlainTextEdit(text)
+        detail.setReadOnly(True)
+        layout.addWidget(detail, 1)
+        layout.addWidget(button("Назад", page.back.emit), alignment=Qt.AlignmentFlag.AlignRight)
+        self.pages.push(page)
+
+    def start_import(self, paths, *, reload=None, journal=None, journal_fallback=False):
+        stage = "Чтение журнала" if journal else "Повторное чтение Excel" if reload else "Чтение протоколов Excel"
+        self.set_notice("")
+        self.activity.update_progress(stage)
+        self.thread = ImportThread(paths, self.storage, self, reload=reload, journal=journal,
+                                   journal_fallback=journal_fallback)
         self.thread.imported.connect(self.append_protocols)
+        self.thread.progress.connect(self.show_import_progress)
         self.thread.finished.connect(self.import_finished)
         self.render()
         self.thread.start()
+
+    def show_import_progress(self, done, total):
+        task = self.thread
+        if task is not None:
+            stage = ("Загрузка протоколов из журнала" if task.journal else
+                     "Повторное чтение Excel" if task.reload else "Чтение протоколов Excel")
+            self.activity.update_progress(stage, done, total)
 
     def append_protocols(self, incoming):
         workspace = self.tabs.workspaces[self.thread.workspace_id]
@@ -418,6 +508,8 @@ class MainWindow(QMainWindow):
         for protocol in incoming:
             index = paths.get(protocol.path)
             if protocol.digest in digests and digests[protocol.digest] != index:
+                if self.thread.journal:
+                    self.thread.duplicates += 1
                 continue
             if index is None:
                 index = len(workspace.protocols)
@@ -446,7 +538,13 @@ class MainWindow(QMainWindow):
         reread = self.thread.reread
         self.thread.deleteLater()
         self.thread = None
-        if task.no_files:
+        self.activity.hide()
+        if task.journal_failed:
+            self.recheck()
+            self.set_notice("Не удалось прочитать журнал. Проверьте доступ к файлу и повторите загрузку.")
+            if task.journal_fallback:
+                self.pick_journal(manual=True)
+        elif task.no_files:
             self.recheck()
             self.set_notice("В выбранной папке нет книг Excel.")
         elif audit_failed:
@@ -457,6 +555,15 @@ class MainWindow(QMainWindow):
                                (p.source_stamp != old.source_stamp or p.digest != old.digest or p.source_problem)})
             self.set_notice("Не удалось записать историю импорта. Проверьте доступ к папке данных.")
         else:
+            if task.journal:
+                issues = task.journal_issues
+                counts = {kind: sum(item[0] == kind for item in issues) for kind in
+                          ("Не найдено", "Нет доступа", "Ошибка чтения", "Нет ссылки", "Неверная ссылка")}
+                current = {id(p) for p in self.protocols}
+                added = sum(id(p) in current for p in task.read_protocols)
+                summary = f"Из журнала добавлено: {added} · Уже загружено: {task.duplicates}"
+                summary += "".join(f" · {label}: {count}" for label, count in counts.items() if count)
+                self.workspace.journal_report = summary, issues
             self.reload_notice_pending = reread if reload else None
             self.tabs.save()
             self.start_registry_checks(retry_failed=reload)
@@ -514,11 +621,18 @@ class MainWindow(QMainWindow):
         self.after_registry_check = after_check
         self.lookup_thread = RegistryCheckThread(self.registry, requests, type_numbers, self, force=force)
         self.lookup_thread.assessed.connect(self.accept_registry_checks)
+        self.lookup_thread.progress.connect(self.show_registry_progress)
         self.lookup_thread.finished.connect(self.registry_checks_finished)
-        self.set_notice("Обновляем сведения в ФИФ ОЕИ…" if force else "Проверяем сведения в ФИФ ОЕИ…")
+        self.set_notice("")
+        self.show_registry_progress(0, len(requests) + len(type_numbers))
         self.recheck(inputs_checked=True)
         self.lookup_thread.start()
         return True
+
+    def show_registry_progress(self, done, total):
+        if self.lookup_thread is not None:
+            title = "Обновление сведений ФИФ ОЕИ" if self.lookup_thread.force else "Проверка ФИФ ОЕИ"
+            self.activity.update_progress(title, done, total)
 
     def accept_registry_checks(self, result):
         self.registry_report = result
@@ -532,6 +646,7 @@ class MainWindow(QMainWindow):
         force = self.lookup_thread.force
         self.lookup_thread.deleteLater()
         self.lookup_thread = None
+        self.activity.hide()
         after_check, self.after_registry_check = self.after_registry_check, None
         self.recheck()
         self.finish_reload()
@@ -649,9 +764,14 @@ class MainWindow(QMainWindow):
                     if self.workspace.ready(protocol))
         counts = [self.instrument_count(protocol) for protocol in self.workspace.protocols]
         total = "—" if None in counts else sum(counts)
-        self.summary.setText(f"Протоколов {len(self.workspace.protocols)}  ·  Приборов {total}  ·  Готово {ready}")
+        self.summary.setText(f"Протоколов: {len(self.workspace.protocols)}  ·  Приборов: {total}  ·  Готово СИ: {ready}")
         self.pdf.update_actions()
         self.add_btn.setEnabled(not self.busy)
+        self.journal_btn.setEnabled(not self.busy)
+        journal_summary, journal_errors = self.workspace.journal_report or ("", ())
+        self.journal_status.setText(journal_summary)
+        self.journal_status.setVisible(bool(journal_summary))
+        self.journal_details.setVisible(bool(journal_errors))
         self.recheck_btn.setEnabled(bool(self.workspace.protocols) and not self.busy)
         self.settings_btn.setEnabled(not self.busy)
         self.tabs.update_controls()
@@ -678,6 +798,15 @@ class MainWindow(QMainWindow):
         self.workspace.status_filter = self.status_filter.currentData()
         self.render_protocol_rows()
 
+    def sort_protocols(self, column):
+        if not 1 <= column <= 4:
+            return
+        workspace = self.workspace
+        workspace.sort_descending = workspace.sort_column == column and not workspace.sort_descending
+        workspace.sort_column = column
+        self.render_protocol_rows()
+        self.tabs.save()
+
     def render_protocol_rows(self, *, restore_view=False):
         horizontal, vertical = self.source.horizontalScrollBar(), self.source.verticalScrollBar()
         if restore_view:
@@ -700,6 +829,21 @@ class MainWindow(QMainWindow):
                 continue
             rows.append((protocol, ("", protocol.number or protocol.path.name, protocol.reader_name,
                                     self.instrument_count(protocol), state)))
+        column = self.workspace.sort_column
+        header = self.source.horizontalHeader()
+        if column is not None:
+            def sort_key(row):
+                value = row[1][column]
+                if column == 3:
+                    return value is None, value or 0
+                if column == 1:
+                    return tuple(int(part) if i % 2 else part for i, part in enumerate(re.split(r"([0-9]+)", value.casefold())))
+                return value.casefold()
+
+            descending = self.workspace.sort_descending
+            rows.sort(key=sort_key, reverse=descending)
+            header.setSortIndicator(column, Qt.SortOrder.DescendingOrder if descending else Qt.SortOrder.AscendingOrder)
+        header.setSortIndicatorShown(column is not None)
         reset = self.source_model.update(rows)
         self.empty.setText("Протоколы по заданным условиям не найдены" if self.workspace.protocols else
                            "Добавьте протоколы Excel или перетащите их сюда.")
@@ -911,6 +1055,8 @@ class MainWindow(QMainWindow):
         return {p.path: workspace.file_issues[p.path] for p in plan.protocols if p.path in workspace.file_issues}
 
     def start_xml_task(self, operation, completed):
+        self.set_notice("")
+        self.activity.update_progress("Формирование XML")
         task = self.xml_thread = FileTask(operation, self)
         task.workspace_id = self.workspace.id
         self.xml_callback = completed
@@ -922,6 +1068,7 @@ class MainWindow(QMainWindow):
         assert task.workspace_id == self.workspace.id
         completed, self.xml_callback = self.xml_callback, None
         task.deleteLater()
+        self.activity.hide()
         completed(task.value, task.error)
 
     def xml_stem(self, protocols):
@@ -1077,5 +1224,11 @@ class MainWindow(QMainWindow):
         suffix = f" из {len(plan.protocols)} протоколов · исключено {len(plan.excluded)}" if plan.ready_only else ""
         if len(files) > 1:
             suffix += f" · файлов {len(files)}"
-        location = files[0].parent if len(files) > 1 else files[0]
-        self.set_notice(f"XML сохранён: {len(plan.results)} записей{suffix}\n{location}")
+        folder = files[0].parent
+        text = f"XML сохранён: {len(plan.results)} записей{suffix}"
+        if len(files) == 1:
+            text += f" · файлов 1 · {files[0].name}"
+        self.workspace.saved_output = folder, text
+        self.workspace.output_result = text
+        self.set_notice("")
+        self.pdf.show_workspace(self.workspace.id)

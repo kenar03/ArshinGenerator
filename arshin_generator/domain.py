@@ -61,6 +61,7 @@ class Instrument:
     elements: tuple[ElementReading, ...] = ()
     problem: str = ""
     outcome: str = ""
+    problem_kind: str = ""
 
 
 def duplicate_serials(instruments) -> tuple[str, ...]:

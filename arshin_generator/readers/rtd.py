@@ -303,6 +303,7 @@ def _instruments(protocol: Protocol, t: list, data: list, points: int, named_ser
     named = named_serials is not None
     by_index = defaultdict(list)
     malformed = []
+    invalid_measurements = set()
     for r, row in enumerate(data[2:], 2):
         block, index, part, entry, suffix, padded, combined, _, status = row[:9]
         if named and protocol.elements:
@@ -332,6 +333,8 @@ def _instruments(protocol: Protocol, t: list, data: list, points: int, named_ser
         if not number or raw != _text(padded) + _text(suffix):
             malformed.append(r)
         values = tuple(tuple(line[c] for c in MEASUREMENT_COLUMNS) for line in rows)
+        if any(isinstance(value, str) and value.startswith("#") for line in values for value in line):
+            invalid_measurements.add(index)
         measured = len(values) == points and (points != 1 or values[0][0] == 0) and all(
             type(value) in (int, float) and isfinite(value) for line in values for value in line
         ) and all(line[-1] >= 0 for line in values)
@@ -350,6 +353,7 @@ def _instruments(protocol: Protocol, t: list, data: list, points: int, named_ser
         number = parts[0][0]
         elements = tuple(item[2] for item in parts)
         problem = ""
+        problem_kind = ""
         outcome = ""
         if len(numbers) != 1 or len({item[1] for item in parts}) != 1:
             problem = "У чувствительных элементов одного прибора расходятся заводские номера."
@@ -360,12 +364,20 @@ def _instruments(protocol: Protocol, t: list, data: list, points: int, named_ser
             if mismatched:
                 logging.info("Протокол [%s], СИ %s: заключение ЧЭ расходится с допусками (%s).",
                              protocol.digest[:12], number, mismatched.source)
-                problem = f"Результаты измерений не соответствуют заключению. Проверьте измерения и допуски."
+                problem = "Результаты измерений не соответствуют заключению. Проверьте измерения и допуски."
+                problem_kind = "conclusion"
             elif all(e.complete and e.status in {PASS, FAIL} for e in elements):
                 outcome = "fail" if any(e.status == FAIL for e in elements) else "pass"
         source = ", ".join(item.source.split(", ", 1)[0] for item in elements)
         source += " / Protocol_Serials" if named else " / Таблицы!B19"
-        protocol.instruments.append(Instrument(number, parts[0][1], source, elements, problem, outcome))
+        if not outcome and not problem_kind:
+            if problem or index in invalid_measurements:
+                problem_kind = "invalid"
+            elif all(element.complete for element in elements):
+                problem_kind = "conclusion"
+            else:
+                problem_kind = "incomplete"
+        protocol.instruments.append(Instrument(number, parts[0][1], source, elements, problem, outcome, problem_kind))
     if named:
         return
     try:

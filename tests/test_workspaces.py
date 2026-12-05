@@ -221,7 +221,7 @@ class WorkspaceTests(unittest.TestCase):
         main = MainWindow(self.storage, Schema(), online=False, registry_session=RegistrySession(storage=self.storage))
         self.addCleanup(main.close)
         self.assertEqual(main.source_model.rows[0][1][3], 5)
-        self.assertEqual(main.summary.text(), "Протоколов 1  ·  Приборов 5  ·  Готово 0")
+        self.assertEqual(main.summary.text(), "Протоколов: 1  ·  Приборов: 5  ·  Готово СИ: 0")
         self.assertEqual(main.source_model.rows[0][1][4], RECHECK)
         self.assertEqual(main.source_model.marked_paths, {protocol.path})
         self.assertEqual(main.source.currentIndex().row(), 0)
@@ -248,7 +248,7 @@ class WorkspaceTests(unittest.TestCase):
             second = main.workspace
             self.open_files(main, files[0], files[1])
             self.assertEqual(server.calls, before)
-            self.assertEqual(main.summary.text(), "Протоколов 2  ·  Приборов 2  ·  Готово 2")
+            self.assertEqual(main.summary.text(), "Протоколов: 2  ·  Приборов: 2  ·  Готово СИ: 2")
             self.assertIsNot(first_model, main.protocols[0])
             self.assertFalse(main.source_model.marked_paths)
             self.mark(main, 0)
@@ -262,7 +262,7 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(main.source_model.marked_paths, {files[2]})
             self.assertEqual(main.source.currentIndex().row(), 11)
             self.assertEqual(scroll.value(), expected_scroll)
-            self.assertEqual(main.summary.text(), "Протоколов 14  ·  Приборов 14  ·  Готово 14")
+            self.assertEqual(main.summary.text(), "Протоколов: 14  ·  Приборов: 14  ·  Готово СИ: 14")
             self.assertEqual(server.calls, before)
             first_view.close()
 
@@ -385,7 +385,8 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertIsNone(main.pdf.thread)
                 self.assertEqual([job.source for job in pdf.call_args.args[0]], [invalid.path])
             self.switch(main, valid_tab)
-            self.assertTrue(main.pdf.footer.isHidden())
+            self.assertIn("XML сохранён", main.pdf.status.text())
+            self.assertFalse(main.pdf.open.isHidden())
 
     def test_import_and_lookup_keep_tab_owner_during_slow_read_and_registry_round(self):
         with registry_http() as server:
@@ -477,7 +478,7 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertFalse(main.can_export or main.export_btn.isEnabled())
                 self.assertTrue(main.protocols[0].restore_pending)
                 self.assertEqual(main.source_model.rows[0][1][-1], RECHECK)
-                self.assertIn("Готово 0", main.summary.text())
+                self.assertIn("Готово СИ: 0", main.summary.text())
                 read.assert_not_called()
                 checksum.assert_not_called()
                 metadata.assert_not_called()

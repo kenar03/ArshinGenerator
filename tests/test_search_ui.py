@@ -94,7 +94,7 @@ class SearchTests(unittest.TestCase):
             main.search_input.setText("альфа")
             self.assertEqual(self.visible(main), [done.path])
             self.assertFalse(main.export_all_action.isEnabled())
-            self.assertEqual(main.summary.text(), "Протоколов 4  ·  Приборов 4  ·  Готово 1")
+            self.assertEqual(main.summary.text(), "Протоколов: 4  ·  Приборов: 4  ·  Готово СИ: 1")
             fixed = fixture(error.path, "Альфа-2", "002B6", sticker="")
             with patch("arshin_generator.ui.main.read_protocol", wraps=readers.read_protocol) as reader:
                 main.reload_protocols(full=True)
