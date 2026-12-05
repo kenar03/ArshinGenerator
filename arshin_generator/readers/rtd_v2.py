@@ -1,3 +1,5 @@
+import logging
+
 from ..domain import Datum
 from . import rtd
 from .equipment import marked_equipment
@@ -16,7 +18,7 @@ def matches(book):
 
 
 def read(book, protocol):
-    protocol.measurement_hint = "Проверьте сохранённые результаты на листах «Данные» и «Таблицы»."
+    protocol.measurement_hint = "Проверьте измерения на листе «Таблицы» и сохраните книгу."
     named = NamedProtocol(book, protocol)
     named.read_fields(MAX_DEVICES)
     serials = named.read_serials(MAX_DEVICES)
@@ -50,7 +52,8 @@ def read(book, protocol):
     protocol.fields["report_results"] = Datum(rtd._present(report[335][0]), "Отчёт!A335")
     for row in (20, 345):
         if protocol.number and protocol.number != text(report[row][0]).partition("№")[2].strip():
-            protocol.issues.append(f"Номер протокола расходится с Отчёт!A{row}.")
+            logging.info("Протокол [%s]: номер расходится с Отчёт!A%s.", protocol.digest[:12], row)
+            protocol.issues.append("Номер протокола отличается от номера в отчёте. Сверьте заголовки на листе «Отчёт».")
 
     catalog = matrix(book["Оборудование"], 301, 6)
     protocol.equipment = marked_equipment(protocol, catalog, strict=True)
@@ -62,5 +65,5 @@ def read(book, protocol):
         reserve = 35 + 2 * len(serials) * protocol.elements
         extra = next((row for row in range(reserve, len(tables)) if tables[row][6] not in ("", None)), None)
         if extra is not None:
-            protocol.issues.append(f"Измерение вне заявленных блоков. Проверьте Таблицы!G{extra}.")
+            protocol.issues.append(f"Есть измерение вне списка партии (Таблицы, G{extra}). Проверьте количество приборов.")
     check_conclusions(protocol, f"{named.field('Conclusion')[1]} и Отчёт!A336")

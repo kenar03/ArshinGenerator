@@ -273,7 +273,7 @@ class RtdTemplateTests(unittest.TestCase):
     def test_new_catalog_empty_or_invalid_category_reports_cell(self):
         empty = fixture(self.root / "empty.xlsx", "Новый", "001B6", customize=lambda b: self.extended_layout(b, 0))
         self.assertFalse(empty.equipment)
-        self.assertIn("знаком «+» в Оборудование!F2:F301", " ".join(check([empty], {}, [], check_registry=False)[0].blockers))
+        self.assertIn("знаком «+» на листе «Оборудование»", " ".join(check([empty], {}, [], check_registry=False)[0].blockers))
 
         def incorrect(book):
             self.extended_layout(book, 1)
@@ -292,7 +292,8 @@ class RtdTemplateTests(unittest.TestCase):
         self.assertEqual(p.fields["marking"].source, "Отчёт!A356")
         self.assertEqual(p.fields["report_results"].source, "Отчёт!A339")
         self.assertEqual(p.report_outcome, "fail")
-        self.assertIn("Таблицы!C19 и Отчёт!A340", " ".join(p.issues))
+        self.assertIn("Итоговые заключения расходятся", " ".join(p.issues))
+        self.assertIn("Отчёт!A340", p.fields["aggregate"].source)
 
     def test_class_c_validates_only_point_zero_for_each_sensitive_element(self):
         for grade in ("AA", "A", "B", "С", "C"):
@@ -321,7 +322,8 @@ class RtdTemplateTests(unittest.TestCase):
                 table[f"G{row}"].value = None
 
         p = fixture(self.root / "bad.xlsx", "Допуск", "001B6", dual=True, inconsistent=(0, 2), customize=class_c)
-        self.assertIn("Данные!I3, Таблицы!C37:J37", p.instruments[0].problem)
+        self.assertIn("Результаты измерений не соответствуют заключению", p.instruments[0].problem)
+        self.assertEqual(p.instruments[0].elements[1].source, "Данные!I3, Таблицы!C37:J37")
         fail = fixture(self.root / "failed.xlsx", "Допуск", "001B6", outcome=rtd.FAIL, dual=True, customize=class_c)
         self.assertEqual(fail.instruments[0].outcome, "fail")
         self.assertFalse(fail.issues)
@@ -779,9 +781,9 @@ class WorkflowTests(unittest.TestCase):
 
         opposite = fixture(self.root / "opposite.xlsx", "ТЕСТ-ПРОТИВОРЕЧИЕ", "019B6", dual=True,
                            outcome="НЕ СООТВЕТСТВУЕТ", positive_report=True)
-        self.assertIn("заключение расходится с измерениями", " ".join(self.checked(opposite)[0].blockers))
+        self.assertIn("Результаты измерений не соответствуют итоговому заключению", " ".join(self.checked(opposite)[0].blockers))
         stale = fixture(self.root / "stale.xlsx", "ТЕСТ-КЭШ-ФОРМУЛЫ", "019B6", dual=True, inconsistent=(0, 2))
-        self.assertIn("расходится с допусками", " ".join(self.checked(stale)[0].blockers))
+        self.assertIn("Результаты измерений не соответствуют заключению", " ".join(self.checked(stale)[0].blockers))
 
         positive = fixture(self.root / "positive.xlsx", "ТЕСТ-ДВА-ПРИГОДЕН", "019B6", dual=True, sticker="")
         result = self.checked(positive)[0]
@@ -1086,8 +1088,8 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "29 февраля"):
             expiry_before_anniversary(date(2024, 2, 29), 1)
 
-        for given, interval, expected in ((None, 4, "ячейку B24"), (date(2026, 11, 22), None, "ячейку K27"),
-                                           (date(2026, 11, 22), 1.5, "ячейку K27"), (date(2024, 2, 29), 1, "29 февраля")):
+        for given, interval, expected in ((None, 4, "ячейку B24"), (date(2026, 11, 22), None, "межповерочный интервал в полных годах (Таблицы, K27)"),
+                                           (date(2026, 11, 22), 1.5, "межповерочный интервал в полных годах (Таблицы, K27)"), (date(2024, 2, 29), 1, "29 февраля")):
             with self.subTest(given=given, interval=interval):
                 protocol = fixture(self.root / "expiry.xlsx", "ТЕСТ-СРОК", "001B6", day=given, interval=interval)
                 self.assertIn(expected, " ".join(self.checked(protocol)[0].blockers))

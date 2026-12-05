@@ -76,7 +76,7 @@ def _prepare_pdf(book, source, *, named=False):
         selected = sum(isinstance(flag, str) and flag == "+" for (flag,) in catalog.Range("F2:F301").Value2)
         labels = report.Range("A35:A334").Value2
         if any(not isinstance(value, str) or not value.strip() for (value,) in labels[:selected]):
-            raise PdfError("Выбранные средства поверки не отображаются в отчёте. Проверьте Оборудование!A2:F301.")
+            raise PdfError("Выбранные средства поверки отсутствуют в отчёте. Проверьте лист «Оборудование».")
         _visible_rows(report, 35, 334, selected)
 
     _visible_rows(report, header + 1, last_reserved, rows)

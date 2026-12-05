@@ -1,3 +1,5 @@
+import logging
+
 from ..domain import Equipment
 from ..public_registry import TYPE_NUMBER
 from .named_protocol import text
@@ -39,7 +41,7 @@ def marked_equipment(protocol, catalog, *, strict=False):
         fields = catalog_fields(row)
         if not any(fields):
             if strict:
-                protocol.issues.append(f"Заполните реквизиты выбранного средства поверки в Оборудование!A{r}:D{r}.")
+                protocol.issues.append(f"Заполните реквизиты выбранного средства поверки (Оборудование, строка {r}).")
             continue
         number, factory, name, _ = fields
         description = f"{number} {name} № {factory}" if number and name and factory else name or number or f"Строка {r}"
@@ -47,6 +49,7 @@ def marked_equipment(protocol, catalog, *, strict=False):
         errors = [f"Оборудование!{column}{r}" for column, value in zip("ABCD", row[:4])
                   if text(value).startswith("#")]
         if errors:
-            protocol.issues.append("Ошибка Excel в реквизитах средства поверки. Проверьте " + ", ".join(errors) + ".")
+            logging.info("Протокол [%s]: ошибки Excel в %s.", protocol.digest[:12], ", ".join(errors))
+            protocol.issues.append(f"Исправьте ошибки Excel в реквизитах средства поверки (Оборудование, строка {r}).")
         result.append(equipment_item(protocol, description, source, fields, f"Оборудование!D{r}", modern=True))
     return result

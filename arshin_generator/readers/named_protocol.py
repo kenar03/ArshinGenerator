@@ -1,4 +1,5 @@
 from datetime import date, datetime
+import logging
 from math import isfinite
 import re
 
@@ -15,6 +16,12 @@ VERIFICATION_KINDS = {"первичной": "1", "первичная": "1", "п�
 
 def text(value):
     return "" if value is None else str(value).strip()
+
+
+def _journal_number_key(value):
+    # Журнал использует «/» перед годом, а имя файла — дефис.
+    separators = str.maketrans("/‐‑–—−\xa0", "------ ")
+    return re.sub(r" *- *", "-", text(value).translate(separators)).strip()
 
 
 def present(value):
@@ -97,11 +104,12 @@ def check_conclusions(protocol, source):
         issue = "Итоговые заключения расходятся."
     elif protocol.instruments and all(item.outcome for item in protocol.instruments):
         measured = "fail" if any(item.outcome == "fail" for item in protocol.instruments) else "pass"
-        issue = "Итоговое заключение расходится с измерениями." if measured != report else ""
+        issue = "Результаты измерений не соответствуют итоговому заключению." if measured != report else ""
     else:
         issue = ""
     if issue:
-        protocol.issues.append(f"{issue} Проверьте {source}.")
+        logging.info("Протокол [%s]: %s %s", protocol.digest[:12], issue, source)
+        protocol.issues.append(issue + " Сверьте заключение на листах «Таблицы» и «Отчёт».")
 
 
 class NamedProtocol:
@@ -119,13 +127,17 @@ class NamedProtocol:
                 cell = self.book[sheet][address]
                 source = f"{sheet}!{address}"
                 if cell.data_type == "e":
-                    self.protocol.issues.append(f"Ошибка Excel в {source}.")
+                    logging.info("Протокол [%s]: %s (%s) содержит %s.",
+                                 self.protocol.digest[:12], source, full, cell.value)
+                    if name != "Owner":
+                        self.protocol.issues.append(f"Исправьте ошибку Excel в ячейке {address} на листе «{sheet}».")
                     value = None
                 else:
                     value = cell.value
                 self.cells[name] = value, source
             except ValueError as exc:
-                self.protocol.issues.append(str(exc))
+                logging.info("Протокол [%s]: %s", self.protocol.digest[:12], exc)
+                self.protocol.issues.append("Нарушена структура протокола. Проверьте, что книга создана из утверждённого шаблона.")
                 self.cells[name] = None, full
         return self.cells[name]
 
@@ -139,8 +151,10 @@ class NamedProtocol:
         protocol = self.protocol
         protocol.number = present(self.field("DisplayNumber")[0])
         journal_number, _ = self.field("Number")
-        if present(journal_number) and present(journal_number) != protocol.number:
-            protocol.issues.append("Номер в Protocol_Number расходится с печатным номером протокола.")
+        if present(journal_number) and _journal_number_key(journal_number) != _journal_number_key(protocol.number):
+            logging.info("Протокол [%s]: Protocol_Number=%r, печатный номер=%r.",
+                         protocol.digest[:12], journal_number, protocol.number)
+            protocol.issues.append("Номер протокола отличается от номера в журнале. Сверьте номер в журнале и имя книги.")
         if not protocol.number or "!!!!!" in protocol.number:
             protocol.issues.append("Нет номера готового протокола. Проверьте " + self.field("DisplayNumber")[1] + ".")
         raw, address = self.field("Count")
@@ -157,7 +171,8 @@ class NamedProtocol:
             protocol.fields["manufacture_year"] = Datum(f"{actual.year:04d}", f"Предполагаемый год из {origin}")
         interval = self.put("interval", "Interval")
         if not re.fullmatch(r"[1-9][0-9]{0,3}", interval):
-            protocol.issues.append(f"Укажите МПИ в полных годах. Проверьте {self.field('Interval')[1]}.")
+            protocol.issues.append("Не указан межповерочный интервал. Укажите его в полных годах."
+                                   if not interval else "Укажите межповерочный интервал в полных годах.")
         elif actual:
             interval_source = self.field("Interval")[1]
             try:
@@ -167,6 +182,9 @@ class NamedProtocol:
                 protocol.issues.append(f"{exc} Проверьте {origin} и {interval_source}.")
         for key, name in (("owner", "Owner"), ("metrologist", "Metrologist"), ("sticker", "Sticker")):
             self.put(key, name)
+        owner = protocol.fields["owner"]
+        if re.fullmatch(r"[-‐‑‒–—−\s]+", owner.value):
+            protocol.fields["owner"] = Datum("", owner.source, owner.raw)
         self.put("sign_mi", "SignMi", sign)
         self.put("sign_pass", "SignPass", sign)
         for key, name, unit in (("temperature", "Temperature", "°C"), ("pressure", "Pressure", "кПа"),
@@ -190,5 +208,8 @@ class NamedProtocol:
             )]
             return checked_serials(raw, code, self.protocol.declared, count, valid, cached, limit)
         except ValueError as exc:
-            self.protocol.serial_issue = f"{exc} Проверьте {source}, {code_source} и Protocol_Serials."
+            logging.info("Протокол [%s]: %s Источники: %s, %s, Protocol_Serials.",
+                         self.protocol.digest[:12], exc, source, code_source)
+            reason = str(exc) if "Protocol_" not in str(exc) else "Нарушена структура списка заводских номеров."
+            self.protocol.serial_issue = reason + " Проверьте номера на листе «Таблицы» и сохраните книгу."
             return []

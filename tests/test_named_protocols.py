@@ -218,10 +218,10 @@ class NamedProtocolTests(unittest.TestCase):
         bad = named_fixture(self.root / "ЧЭ.xlsx", model="ТСП-0193", dual=True,
                             customize=lambda b: b["Данные"].__setitem__("C3", 1))
         self.assertTrue(bad.issues)
-        self.assertIn("кэши", bad.issues[0])
+        self.assertIn("Не удалось сопоставить номера", bad.issues[0])
         extra = named_fixture(self.root / "Резерв.xlsx", model="ТСП-0193",
                               customize=lambda b: b["Таблицы"].__setitem__("G37", 100))
-        self.assertIn("Измерение вне заявленных блоков. Проверьте Таблицы!G37.", extra.issues)
+        self.assertIn("Есть измерение вне списка партии (Таблицы, G37). Проверьте количество приборов.", extra.issues)
 
     def test_serials_cache_tail_count_owner_and_error_cells(self):
         for address, value in (("P6", "0002B6"), ("P2", 2), ("P106", False)):
@@ -231,9 +231,9 @@ class NamedProtocolTests(unittest.TestCase):
             self.assertFalse(bad.instruments)
         missing = named_fixture(self.root / "Владелец.xlsx",
                                 customize=lambda b: b["Таблицы"].__setitem__("E5", None))
-        self.assertIn("ячейку E5", " ".join(self.checked(missing)[0].blockers))
+        self.assertIn("Не указан владелец СИ (Таблицы, E5).", " ".join(self.checked(missing)[0].blockers))
         error = named_fixture(self.root / "Ошибка.xlsx", customize=lambda b: b["Таблицы"].__setitem__("D11", "#REF!"))
-        self.assertIn("Ошибка Excel в Таблицы!D11.", error.issues)
+        self.assertIn("Исправьте ошибку Excel в ячейке D11 на листе «Таблицы».", error.issues)
 
         def relocated_owner(book):
             book.defined_names["Protocol_Owner"].attr_text = "'Таблицы'!$N$5"
@@ -242,6 +242,33 @@ class NamedProtocolTests(unittest.TestCase):
         moved = named_fixture(self.root / "Именованный.xlsx", customize=relocated_owner)
         self.assertEqual(moved.fields["owner"].value, "Владелец из именованного диапазона")
         self.assertEqual(moved.fields["owner"].source, "Таблицы!N5")
+
+    def test_owner_is_required_and_only_comes_from_excel(self):
+        for model, address in (("ТСП-0193", "C6"), ("ТПП-0392", "E5")):
+            for value in (None, "  \xa0 ", "-", "— ‑", "#REF!"):
+                with self.subTest(model=model, owner=value):
+                    p = named_fixture(self.root / f"{model}.xlsx", model=model,
+                                      customize=lambda b: b["Таблицы"].__setitem__(address, value))
+                    self.storage.save_confirmation("protocol", protocol_key(p), {"owner": "Прежний владелец"},
+                                                   "Тест", "Тест")
+                    results = check([p], self.storage.confirmations(), self.storage.entries(),
+                                    laboratory={**self.storage.laboratory(), "owner": "ООО «ЧТП»"})
+                    self.assertFalse(results[0].value("owner"))
+                    self.assertEqual(results[0].blockers, (f"Не указан владелец СИ (Таблицы, {address}).",))
+                    with self.assertRaisesRegex(ValueError, "блокирующих замечаний"):
+                        format_packets(results, Schema())
+
+    def test_journal_number_accepts_filename_separator_but_checks_number(self):
+        for model, sheet, address in (("ТСМ-0193", "Данные", "AA5"), ("ТПР-0192", "Таблицы", "P114")):
+            for number, matches in (("П-Т1-з2-1331/26", True), ("П‑Т1-з2-1331 — 26", True),
+                                    ("П-Т1-з2-1330/26", False), ("П-Т1-з2-1331/25", False)):
+                with self.subTest(model=model, number=number):
+                    p = named_fixture(self.root / "П-Т1-з2-1331-26.xlsx", model=model,
+                                      customize=lambda b: b[sheet].__setitem__(address, number))
+                    self.assertEqual(p.number, "П-Т1-з2-1331-26")
+                    self.assertEqual(not p.issues, matches)
+                    if not matches:
+                        self.assertIn("Номер протокола отличается от номера в журнале.", p.issues[0])
 
     def test_tpp_tpr_modifications_and_only_active_measurements(self):
         for model, execution, points, primary in (
@@ -264,14 +291,14 @@ class NamedProtocolTests(unittest.TestCase):
         def changed(sheet, address, value):
             return lambda book: book[sheet].__setitem__(address, value)
 
-        for address, value, message in (("F21", None, "нет числового"), ("H21", 0.2, "нестабильность"),
-                                         ("L20", None, "нестабильность"), ("D10", "Не годен", "расходятся")):
+        for address, value, message in (("F21", None, "не завершены измерения"), ("H21", 0.2, "проверки нестабильности"),
+                                         ("L20", None, "проверки нестабильности"), ("D10", "Не годен", "расходятся")):
             p = named_fixture(self.root / f"{address}.xlsx", customize=changed("Таблицы", address, value))
             issues = " ".join(self.checked(p)[0].blockers).casefold()
             self.assertIn(message, issues)
         periodic = named_fixture(self.root / "Заключение.xlsx", primary=False,
                                  customize=changed("Таблицы", "H21", 0.2))
-        self.assertIn("Индивидуальное заключение расходится", periodic.instruments[0].problem)
+        self.assertIn("Результаты измерений не соответствуют заключению", periodic.instruments[0].problem)
         primary = named_fixture(self.root / "Разные точки.xlsx", primary=True,
                                 customize=lambda b: [b["Таблицы"].__setitem__(c, v)
                                                      for c, v in (("B21", 900), ("L20", "–"), ("M20", "–"))])
@@ -302,6 +329,9 @@ class NamedProtocolTests(unittest.TestCase):
                 p = named_fixture(self.root / "Эталон.xlsx", model=model,
                                   customize=lambda b: mark(b, identifier, label))
                 self.assertEqual(not p.issues, correct)
+                if not correct:
+                    self.assertIn(f"Для {model[:3]} нельзя использовать эталон "
+                                  f"{'ПРО' if model.startswith('ТПП') else 'ППО'}.", p.issues)
         p = named_fixture(self.root / "Тип.xlsx",
                           customize=lambda b: b["Таблицы"].__setitem__("K3", "12345-12"))
         self.assertIn("32632-11", p.modification_issue)

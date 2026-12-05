@@ -1,3 +1,4 @@
+import logging
 from math import isclose
 import re
 
@@ -16,6 +17,7 @@ REQUIRED_SHEETS = {"Таблицы", "Отчёт", "Оборудование"}
 TYPE_NUMBER = "32632-11"
 PASS = "СООТВЕТСТВУЕТ"
 FAIL = "НЕ СООТВЕТСТВУЕТ"
+MEASUREMENT_HINT = "Проверьте измерения на листе «Таблицы» и сохраните книгу."
 
 
 def matches(book):
@@ -49,7 +51,12 @@ def _check_equipment(protocol, catalog, family):
         identifier, name, _, kind, _, flag = map(text, values)
         if flag == "+" and (reference := _reference_family(identifier, name)):
             if reference != family or kind != "Эталон":
-                protocol.issues.append(f"Для ТПП выбирайте ППО, для ТПР — ПРО. Проверьте Оборудование!A{row}:F{row}.")
+                logging.info("Протокол [%s]: несовместимое средство на листе «Оборудование», строка %s.",
+                             protocol.digest[:12], row)
+                if family in {"ТПП", "ТПР"} and reference in {"ТПП", "ТПР"} and reference != family:
+                    protocol.issues.append(f"Для {family} нельзя использовать эталон {'ППО' if reference == 'ТПП' else 'ПРО'}.")
+                else:
+                    protocol.issues.append("Проверьте тип выбранного эталона на листе «Оборудование».")
 
 
 def _stability(active, primary):
@@ -78,24 +85,27 @@ def _instrument(index, serial, tables, report, points, primary):
     complete = all(number(value) for row in values for value in row)
     stability = ()
     if tables[first][0] != serial or report[conclusion][4] != serial:
-        problem = "Сохранённый номер прибора расходится со списком партии."
+        problem = "Номер прибора отличается от списка партии. Проверьте заводские номера в Excel."
     elif not complete:
-        problem = "Нет числового результата или есть ошибка Excel в активных строках измерений."
+        if any(value not in (None, "", "-", "–", "—") and not number(value) for row in values for value in row):
+            problem = "Некорректные результаты измерений. Проверьте значения на листе «Таблицы»."
+        else:
+            problem = "Не завершены измерения. " + MEASUREMENT_HINT
     elif any(row[8] < 0 or row[9] < 0 for row in values):
-        problem = "Сохранён отрицательный допуск."
+        problem = "Указан отрицательный допуск. Проверьте измерения на листе «Таблицы»."
     else:
         stability, consistent = _stability(active, primary)
         if not consistent:
             complete = False
-            problem = f"Проверьте сохранённую нестабильность и её допуск в Таблицы!L{first}:M{first}."
+            problem = "Результат проверки нестабильности отсутствует или неверен. Проверьте измерения на листе «Таблицы»."
         else:
             # В заключении шаблона сравниваются отклонение и допуск в мВ (H и J).
             failed = any(abs(row[6]) > row[8] for row in values) or bool(stability and stability[0] > stability[1])
             measured = "fail" if failed else "pass"
             if not saved:
-                problem = f"Нет индивидуального заключения. Проверьте Отчёт!H{conclusion}."
+                problem = "Не указано заключение о пригодности. Проверьте лист «Отчёт»."
             elif saved != measured:
-                problem = f"Индивидуальное заключение расходится с измерениями. Проверьте Отчёт!H{conclusion}."
+                problem = "Результаты измерений не соответствуют заключению. Проверьте измерения и лист «Отчёт»."
             else:
                 outcome = measured
     reading = ElementReading(1, {"pass": PASS, "fail": FAIL}.get(saved, ""), complete, source,
@@ -105,7 +115,7 @@ def _instrument(index, serial, tables, report, points, primary):
 
 def read(book, protocol):
     protocol.elements = 1
-    protocol.measurement_hint = "Проверьте активные строки на листе «Таблицы» и заключения на листе «Отчёт»."
+    protocol.measurement_hint = MEASUREMENT_HINT
     named = NamedProtocol(book, protocol)
     named.read_fields(MAX_DEVICES)
     serials = named.read_serials(MAX_DEVICES)
@@ -137,7 +147,8 @@ def read(book, protocol):
     protocol.report_outcome = _outcome(protocol.evidence, r"^заключение:\s*си\s+(не\s+)?год(?:ен|на|ны)\b")
     for row in (17, 646):
         if protocol.number and protocol.number != text(report[row][0]).partition("№")[2].strip():
-            protocol.issues.append(f"Номер протокола расходится с Отчёт!A{row}.")
+            logging.info("Протокол [%s]: номер расходится с Отчёт!A%s.", protocol.digest[:12], row)
+            protocol.issues.append("Номер протокола отличается от номера в отчёте. Сверьте заголовки на листе «Отчёт».")
 
     _check_equipment(protocol, matrix(book["Оборудование"], 301, 6), family)
     points = integer(named.field("PointCount")[0], MAX_POINTS)
@@ -147,9 +158,15 @@ def read(book, protocol):
         primary = protocol.fields["verification_type"].value == "1"
         protocol.instruments = [_instrument(i, serial, tables, report, points, primary)
                                 for i, serial in enumerate(serials)]
+        for instrument in protocol.instruments:
+            if instrument.problem:
+                logging.info("Протокол [%s], СИ %s: %s Источник: %s",
+                             protocol.digest[:12], instrument.serial, instrument.problem, instrument.source)
         for i in range(len(serials), MAX_DEVICES):
             first, conclusion = FIRST_MEASUREMENT + i * MAX_POINTS, FIRST_CONCLUSION + i
             if any(text(value) for value in (tables[first][0], report[conclusion][4], report[conclusion][7])):
-                protocol.issues.append(f"Лишний блок прибора. Проверьте Таблицы!A{first} и Отчёт!E{conclusion}:H{conclusion}.")
+                logging.info("Протокол [%s]: лишний прибор в Таблицы!A%s и Отчёт!E%s:H%s.",
+                             protocol.digest[:12], first, conclusion, conclusion)
+                protocol.issues.append("В измерениях или отчёте есть прибор вне списка партии. Проверьте заводские номера.")
                 break
     check_conclusions(protocol, f"{named.field('Conclusion')[1]} и Отчёт!A635")

@@ -19,7 +19,8 @@ def saved_serials(book, limit):
         return checked_serials(raw, named_value(book, "DateCode"), declared, named_value(book, "SerialCount"),
                                named_value(book, "SerialsValid"), cached, limit)
     except ValueError as exc:
-        raise PdfError(str(exc)) from exc
+        reason = str(exc) if "Protocol_" not in str(exc) else "Нарушена структура списка заводских номеров."
+        raise PdfError(reason) from exc
 
 
 def verify_number(book, report, source, *addresses):

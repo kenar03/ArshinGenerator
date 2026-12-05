@@ -425,31 +425,23 @@ class ProtocolPage(Page):
     def show_issues(self, box, protocol):
         issues = dict.fromkeys(issue for record in self.records for issue in record.shared_issues)
         group = {}
-        incomplete = []
         for record in self.records:
-            if record.incomplete_measurements:
-                incomplete.append(serial_text(record.instrument))
             for issue in record.issues:
-                if record.incomplete_measurements and issue.startswith("Не завершены измерения."):
+                if issue in issues:
                     continue
                 title, _, hint = issue.partition(" Проверьте ")
-                group.setdefault(title, {}).setdefault(hint, []).append(serial_text(record.instrument))
-        if incomplete:
-            serials = examples(incomplete)
-            hint = f" ({serials})" if serials else ""
-            issues[f"Приборов с незавершёнными измерениями: {len(incomplete)}{hint}. {protocol.measurement_hint}"] = None
-        for title, locations in group.items():
-            serials = [serial for names in locations.values() for serial in names]
-            names = examples(serials)
-            detail = f" · {names}" if names else ""
-            hints = []
-            for location, affected in locations.items():
-                if not location:
-                    continue
-                affected_names = examples(affected) if len(locations) > 1 else ""
-                prefix = f"Для № {affected_names} проверьте" if affected_names else "Проверьте"
-                hints.append(f"{prefix} {location.rstrip('.')}.")
-            issues[" ".join((f"{title.rstrip('.')}{detail}.", *hints))] = None
+                affected, hints = group.setdefault(title, ({}, set()))
+                affected[id(record.instrument)] = serial_text(record.instrument)
+                hints.add(hint)
+        for title, (affected, hints) in group.items():
+            names = examples(list(dict.fromkeys(filter(None, affected.values()))))
+            detail = f" ({names})" if names else ""
+            summary = f"{title.rstrip('.')}: {len(affected)} СИ{detail}."
+            if len(hints) == 1 and (hint := next(iter(hints))):
+                summary += f" Проверьте {hint}"
+            elif any(hints):
+                summary += " Проверьте данные этих приборов в Excel."
+            issues[summary] = None
         if not self.records:
             issues.update(dict.fromkeys(self.workspace.source_issues.get(id(protocol), ())))
         box.addWidget(section_label("Проверка протокола Excel"))
@@ -457,6 +449,8 @@ class ProtocolPage(Page):
         if protocol.notices:
             box.addWidget(label("\n".join(dict.fromkeys(protocol.notices))))
         assessment = self.workspace.registry_assessments[id(protocol)]
-        registry = (*assessment.issues, *assessment.notices)
+        registry = dict.fromkeys((*assessment.issues, *assessment.notices))
+        registry.pop("Средства поверки не проверены: в протоколе нет перечня.", None)
+        status = "Проверка ФИФ ОЕИ не завершена." if assessment.pending else "Сведения ФИФ ОЕИ подтверждены."
         box.addWidget(section_label("Проверка ФИФ ОЕИ"))
-        box.addWidget(label("\n".join(f"• {issue}" for issue in registry) or "Сведения ФИФ ОЕИ подтверждены."))
+        box.addWidget(label("\n".join(f"• {issue}" for issue in registry) or status))

@@ -126,12 +126,12 @@ def prepare_pdf(book, source):
     flags = equipment.Range("F2:G301").Value2
     selected = sum(flag == "+" for flag, _ in flags)
     if sum(type(index) in (int, float) for _, index in flags) != selected:
-        raise PdfError("Выбранные средства поверки не отображаются в отчёте. Проверьте Оборудование!A2:F301.")
+        raise PdfError("Выбранные средства поверки отсутствуют в отчёте. Проверьте лист «Оборудование».")
     if text(report.Range("B657").Value2) != "Зав. №" or not text(report.Range("B2362").Value2).startswith("Заключение"):
         raise PdfError("Не найдены измерения или заключения на листе «Отчёт».")
     labels = report.Range(f"E{FIRST_CONCLUSION}:E{FIRST_CONCLUSION + MAX_DEVICES - 1}").Value2
     if [value for (value,) in labels[:len(serials)]] != serials:
-        raise PdfError("Номера в заключениях отчёта расходятся с Protocol_Serials.")
+        raise PdfError("Номера в заключениях отличаются от списка партии. Проверьте заводские номера в Excel.")
 
     unprotect_report(report)
     _rows(report, 34, LAST_ROW).Hidden = False

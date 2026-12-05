@@ -137,6 +137,34 @@ class InterfaceTests(unittest.TestCase):
             preview.deleteLater()
             main.close()
 
+    def test_tpp_preview_groups_incomplete_measurements_without_block_addresses(self):
+        from tests.test_named_protocols import named_fixture
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            main = self.window(root)
+
+            def missing_measurements(book):
+                for row in (20, 30, 40, 50, 60):
+                    book["Таблицы"][f"F{row}"] = None
+                book["Оборудование"]["F2"] = None
+
+            protocol = named_fixture(root / "ТПП.xlsx", raw="0001–0005B6", primary=False,
+                                     serials=tuple(f"{i:04d}B6" for i in range(1, 6)),
+                                     customize=missing_measurements)
+            main.protocols = [protocol]
+            main.recheck()
+            page = ProtocolPage(main, protocol)
+            detail = "\n".join(label.text() for label in page.findChildren(QLabel))
+            self.assertEqual(detail.count("Не завершены измерения"), 1)
+            self.assertIn("5 СИ (0001B6, 0002B6, 0003B6, 0004B6 и ещё 1)", detail)
+            self.assertEqual(detail.count("Не выбраны средства поверки"), 1)
+            self.assertNotIn("Таблицы!A20", detail)
+            self.assertNotIn("Отчёт!E2364", detail)
+            self.assertFalse(main.can_export)
+            page.close()
+            main.close()
+
     def verify_protocols(self, main):
         main.workspace.type_lookups = {"56560-14": TypeLookup(title="Термопреобразователи сопротивления")}
         main.workspace.lookups = {
@@ -389,7 +417,7 @@ class InterfaceTests(unittest.TestCase):
             [record] = main.results
             self.assertTrue(record.incomplete_measurements)
             common = " ".join(record.shared_issues)
-            self.assertIn("владельца", common)
+            self.assertIn("Не указан владелец СИ", common)
             self.assertIn("Не указана методика поверки", common)
             self.assertIn("лист «Отчёт», ячейку A33", common)
             self.assertTrue(record.equipment)
@@ -435,7 +463,7 @@ class InterfaceTests(unittest.TestCase):
             self.wait_for_import(main)
             [record] = main.results
             self.assertEqual({entry.category for entry in record.equipment}, {"mieta"})
-            self.assertIn("владельца", " ".join(record.data_issues))
+            self.assertIn("Не указан владелец СИ", " ".join(record.data_issues))
             self.assertNotIn("срок поверки средства истёк", " ".join(record.data_issues).lower())
             self.assertIn("Срок поверки средства истёк", " ".join(record.registry_issues))
             self.assertNotIn("владельца", " ".join(record.registry_issues))
@@ -449,8 +477,8 @@ class InterfaceTests(unittest.TestCase):
             labels = [widget.text() for widget in dialog.scroll.widget().findChildren(QLabel)]
             excel = labels[labels.index("Проверка протокола Excel") + 1]
             registry = labels[labels.index("Проверка ФИФ ОЕИ") + 1]
-            self.assertIn("незавершёнными измерениями: 1", excel)
-            self.assertIn("ячейку J24", excel)
+            self.assertIn("Не завершены измерения: 1 СИ", excel)
+            self.assertIn("Не указан владелец СИ (Отчёт, J24).", excel)
             self.assertIn("Оборудование!D5", excel)
             self.assertIn("Срок поверки средства истёк", registry)
             self.assertIn("с неверными или неполными реквизитами не проверены", registry)
@@ -535,8 +563,8 @@ class InterfaceTests(unittest.TestCase):
             self.assertFalse(main.results or main.can_export or main.can_refresh_for_export())
             dialog = ProtocolPage(main, main.protocols[-1])
             texts = "\n".join(widget.text() for widget in dialog.scroll.widget().findChildren(QLabel))
-            self.assertIn("Нет сохранённых групп измерений", texts)
-            self.assertIn("Укажите фактического владельца СИ", texts)
+            self.assertIn("Нет результатов измерений", texts)
+            self.assertIn("Не указан владелец СИ", texts)
             self.assertIn("Сведения ФИФ ОЕИ подтверждены", texts)
             self.assertIn("Средства поверки: проверено 1 из 1", texts)
             self.assertIsNone(dialog.instrument_model)
@@ -551,7 +579,7 @@ class InterfaceTests(unittest.TestCase):
             main.import_paths([workbook.path])
             self.wait_for_import(main)
             [record] = main.results
-            self.assertIn("владельца", " ".join(record.data_issues))
+            self.assertIn("Не указан владелец СИ", " ".join(record.data_issues))
             self.assertFalse(record.registry_issues)
             self.assertTrue(record.registry_pending)
             self.assertFalse(main.export_all_action.isEnabled())
@@ -560,7 +588,7 @@ class InterfaceTests(unittest.TestCase):
             labels = [widget.text() for widget in dialog.scroll.widget().findChildren(QLabel)]
             excel = labels[labels.index("Проверка протокола Excel") + 1]
             registry = labels[labels.index("Проверка ФИФ ОЕИ") + 1]
-            self.assertIn("владельца", excel)
+            self.assertIn("Не указан владелец СИ", excel)
             self.assertIn("Нет связи с ФИФ ОЕИ", registry)
             self.assertNotIn("не найден", registry)
             self.assertEqual(dialog.equipment_models["mis"].rows[0][1][-1], "Не удалось проверить")
@@ -692,7 +720,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertIsNone(main.settings_btn.menu())
             dialog = ProtocolPage(main, main.protocols[0])
             detail = "\n".join(label.text() for label in dialog.findChildren(QLabel))
-            self.assertEqual(detail.count("Приборов с незавершёнными измерениями: 25"), 1)
+            self.assertEqual(detail.count("Не завершены измерения: 25 СИ"), 1)
             self.assertIn("Приборов: 25 · Пригодны: 0 · Непригодны: 0 · Проблемных: 25", detail)
             self.assertIn("Проверка протокола Excel", detail)
             self.assertNotIn("Готов к выгрузке", detail)
@@ -739,9 +767,10 @@ class InterfaceTests(unittest.TestCase):
             main.recheck()
             preview = ProtocolPage(main)
             texts = "\n".join(label.text() for label in preview.findChildren(QLabel))
-            self.assertEqual(texts.count("Сохранённый результат ЧЭ расходится с допусками"), 1)
-            self.assertIn("Для № 001B6 проверьте Данные!I2, Таблицы!C35:J36", texts)
-            self.assertIn("Для № 002B6 проверьте Данные!I3, Таблицы!C37:J38", texts)
+            self.assertEqual(texts.count("Результаты измерений не соответствуют заключению"), 1)
+            self.assertIn("2 СИ (001B6, 002B6)", texts)
+            self.assertNotIn("Данные!I", texts)
+            self.assertNotIn("Таблицы!C35:J36", texts)
             self.assertNotIn("Печатная вместимость", texts)
             self.assertEqual(texts.count("Проверка протокола Excel"), 1)
             self.assertFalse(main.can_export)
@@ -1352,7 +1381,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertFalse(any("mi_number=001" in url for url in server.calls - initial))
             dialog = ProtocolPage(main, main.protocols[-1])
             texts = "\n".join(label.text() for label in dialog.scroll.widget().findChildren(QLabel))
-            self.assertIn("Укажите фактического владельца", texts)
+            self.assertIn("Не указан владелец СИ", texts)
             self.assertIn("пропущена из-за приостановки", texts)
             self.assertEqual(dialog.equipment_models["mis"].rows[0][1][-1], "Проверка отложена")
             dialog.close()

@@ -9,7 +9,7 @@ from ..domain import Datum, ElementReading, Equipment, Instrument, Protocol
 from ..normalization import DASHES, family_prefix, serial, serial_list
 from ..public_registry import TYPE_NUMBER
 from .equipment import catalog_fields, equipment_item, marked_equipment
-from .named_protocol import FORMAT_NAME, condition, matrix as _matrix, sign
+from .named_protocol import FORMAT_NAME, check_conclusions, condition, matrix as _matrix, sign
 from .rtd_print import prepare_pdf
 
 VERSION = "rtd-v1"
@@ -172,7 +172,7 @@ def _extended_report_rows(report):
 
 
 def read(book, protocol: Protocol) -> None:
-    protocol.measurement_hint = "Проверьте сохранённые результаты на листах «Данные» и «Таблицы»."
+    protocol.measurement_hint = "Проверьте измерения на листе «Таблицы» и сохраните книгу."
     data = _matrix(book["Данные"], DATA_LAST_ROW, 12)
     t = _matrix(book["Таблицы"], MEASUREMENT_LAST_ROW, 12)
     catalog = _matrix(book["Оборудование"], 301, 6)
@@ -193,7 +193,7 @@ def read(book, protocol: Protocol) -> None:
     if not protocol.number or "!!!!!" in protocol.number:
         protocol.issues.append("Нет номера готового протокола (Таблицы!D1). Сохраните завершённую книгу в Excel.")
     if protocol.number and protocol.number not in _text(report[20][0]):
-        protocol.issues.append("Номер протокола расходится с Отчёт!A20. Сохраните книгу в Excel и загрузите снова.")
+        protocol.issues.append("Номер протокола отличается от номера в отчёте. Сверьте заголовок и сохраните книгу в Excel.")
         protocol.report_outcome = ""
     scheme = _text(t[27][7]).casefold().replace("x", "х").replace("×", "х")
     if scheme in {"2", "3", "4", "2х2", "2х3", "2х4"}:
@@ -201,7 +201,7 @@ def read(book, protocol: Protocol) -> None:
     else:
         protocol.issues.append("Укажите поддерживаемую схему соединения в Таблицы!H27.")
     if protocol.declared and protocol.elements and protocol.declared * protocol.elements > DATA_LAST_ROW - 1:
-        protocol.issues.append("Количество заявленных измерительных блоков превышает диапазон расчётных строк.")
+        protocol.issues.append("Слишком много приборов для выбранной схемы соединения. Проверьте количество и схему.")
 
     def put(key, value, source, raw=None):
         protocol.fields[key] = Datum(value, source, _text(value if raw is None else raw))
@@ -239,7 +239,7 @@ def read(book, protocol: Protocol) -> None:
             component_issues.append(f"{caption} в Таблицы!{column}27 содержит ошибку Excel «{_text(raw)}».")
     interval = protocol.fields["interval"].value
     if not re.fullmatch(r"[1-9][0-9]*", interval):
-        protocol.issues.append("Укажите МПИ в полных годах. Проверьте лист «Таблицы», ячейку K27.")
+        protocol.issues.append("Укажите межповерочный интервал в полных годах (Таблицы, K27).")
     elif type(actual) is date:
         try:
             if len(interval) > 4:
@@ -247,7 +247,7 @@ def read(book, protocol: Protocol) -> None:
             expiry = expiry_before_anniversary(actual, int(interval))
             put("valid_date", expiry.isoformat(), "Таблицы!B24 и K27 · дата поверки + МПИ − 1 день")
         except ValueError as exc:
-            protocol.issues.append(f"{exc} Проверьте дату и МПИ в Таблицы!B24 и K27.")
+            protocol.issues.append(f"{exc} Проверьте дату поверки и межповерочный интервал.")
     put("serial_list", _present(t[19][1]), "Таблицы!B19 / D2:G4")
     put("aggregate", _present(t[19][2]), f"Таблицы!C19 / {conclusion_cell}")
     if results_row:
@@ -273,14 +273,7 @@ def read(book, protocol: Protocol) -> None:
                 protocol.issues.append(f"Ошибка Excel в строке средства поверки Таблицы!A{row}.")
     points = 1 if _text(t[27][6]).upper() in {"C", "С"} else 2
     _instruments(protocol, t, data, points)
-    if not protocol.report_outcome or not protocol.conclusion_outcome:
-        protocol.issues.append(f"Не заполнено итоговое заключение. Проверьте Таблицы!C19 и {conclusion_cell}.")
-    elif protocol.report_outcome != protocol.conclusion_outcome:
-        protocol.issues.append(f"Итоговые заключения расходятся. Проверьте Таблицы!C19 и {conclusion_cell}.")
-    elif protocol.instruments and all(item.outcome for item in protocol.instruments):
-        measured = "fail" if any(item.outcome == "fail" for item in protocol.instruments) else "pass"
-        if measured != protocol.report_outcome:
-            protocol.issues.append(f"Итоговое заключение расходится с измерениями. Проверьте Таблицы!C19 и {conclusion_cell}.")
+    check_conclusions(protocol, f"Таблицы!C19 и {conclusion_cell}")
 
 
 def _source_ranges(t, declared):
@@ -346,11 +339,12 @@ def _instruments(protocol: Protocol, t: list, data: list, points: int, named_ser
             part, _text(status), measured, f"Данные!I{r}, Таблицы!C{first}:J{first + points - 1}", values if measured else ()
         )))
     if malformed:
-        protocol.issues.append("Некорректные или отсутствующие кэши индексов/номеров на листе «Данные»: " +
-                               ", ".join(map(str, malformed[:12])) + ". Сохраните книгу в Excel.")
+        logging.info("Протокол [%s]: ошибочные номера или индексы ЧЭ в строках «Данные»: %s.",
+                     protocol.digest[:12], malformed[:12])
+        protocol.issues.append("Не удалось сопоставить номера с измерениями. Проверьте номера и сохраните книгу в Excel.")
     if protocol.declared and set(by_index) != set(range(protocol.declared)):
-        protocol.issues.append(f"Указано {protocol.declared} СИ, число или индексы групп в сохранённых строках "
-                               f"не совпадают (найдено {len(by_index)}).")
+        protocol.issues.append(f"Указано {protocol.declared} СИ, найдено измерений для {len(by_index)}. "
+                               "Проверьте количество приборов и измерения.")
     for index, parts in sorted(by_index.items()):
         numbers = {item[0] for item in parts}
         number = parts[0][0]
@@ -364,7 +358,9 @@ def _instruments(protocol: Protocol, t: list, data: list, points: int, named_ser
         else:
             mismatched = next((e for e in elements if _status_disagrees(e)), None)
             if mismatched:
-                problem = f"Сохранённый результат ЧЭ расходится с допусками. Проверьте {mismatched.source}."
+                logging.info("Протокол [%s], СИ %s: заключение ЧЭ расходится с допусками (%s).",
+                             protocol.digest[:12], number, mismatched.source)
+                problem = f"Результаты измерений не соответствуют заключению. Проверьте измерения и допуски."
             elif all(e.complete and e.status in {PASS, FAIL} for e in elements):
                 outcome = "fail" if any(e.status == FAIL for e in elements) else "pass"
         source = ", ".join(item.source.split(", ", 1)[0] for item in elements)
@@ -386,7 +382,7 @@ def _instruments(protocol: Protocol, t: list, data: list, points: int, named_ser
         if batch != [item.serial for item in protocol.instruments]:
             raise ValueError("Список партии и номера в сохранённых строках измерений различаются.")
     except ValueError as exc:
-        protocol.serial_issue = f"{exc} Проверьте Таблицы!B19, D2:G4 и лист «Данные»."
+        protocol.serial_issue = f"{exc} Проверьте заводские номера на листе «Таблицы»."
         if not protocol.instruments and _present(t[19][1]):
             try:
                 # The original batch text remains in the serial_list field. Each fallback row has only a parsed number.
