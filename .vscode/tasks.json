@@ -1,0 +1,87 @@
+
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "СИ-Экспорт: полная сборка",
+            "type": "process",
+            "command": "powershell.exe",
+            "args": [
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "${workspaceFolder}/build.ps1",
+                "-Python",
+                "${workspaceFolder}/.venv/Scripts/python.exe",
+                "-UseExistingEnvironment",
+                "-IsccPath",
+                "C:/Program Files/Inno Setup 7/ISCC.exe"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "presentation": {
+                "reveal": "always",
+                "panel": "dedicated",
+                "clear": true
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "СИ-Экспорт: только Portable",
+            "type": "process",
+            "command": "powershell.exe",
+            "args": [
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                "${workspaceFolder}/build.ps1",
+                "-Python",
+                "${workspaceFolder}/.venv/Scripts/python.exe",
+                "-UseExistingEnvironment",
+                "-PortableOnly"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "СИ-Экспорт: запуск тестов",
+            "type": "process",
+            "command": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "args": ["-m", "unittest", "-v"],
+            "group": "test",
+            "problemMatcher": []
+        },
+        {
+            "label": "СИ-Экспорт: запуск из исходников",
+            "type": "process",
+            "command": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "args": ["-m", "arshin_generator"],
+            "problemMatcher": []
+        },
+        {
+            "label": "СИ-Экспорт: обновление зависимостей",
+            "type": "process",
+            "command": "${workspaceFolder}/.venv/Scripts/python.exe",
+            "args": [
+                "-m",
+                "pip",
+                "install",
+                "-r",
+                "requirements-build.txt"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": []
+        }
+    ]
+}
