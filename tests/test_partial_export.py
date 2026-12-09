@@ -38,6 +38,23 @@ class PartialExportTests(unittest.TestCase):
         self.assertFalse(errors)
         return [entry.findtext(f".//{{{NS}}}manufactureNum") for entry in root]
 
+    def test_ready_only_leaves_out_protocol_with_cyrillic_serial(self):
+        with registry_http() as server:
+            main = self.window(server.opener)
+            good = self.book("Готовый", "008b6")
+            bad = self.book("С кириллицей", "009В6")
+            self.open_files(main, good.path, bad.path)
+            self.assertFalse(main.export_all_action.isEnabled())
+            self.assertTrue(main.export_ready_action.isEnabled())
+            destination = self.root / "Готовые.xml"
+            with patch("arshin_generator.ui.main.confirm_export_plan", return_value=True) as confirm, \
+                    patch.object(main, "choose_xml_path", return_value=destination):
+                main.export_ready_action.trigger()
+                self.wait(main)
+                [omitted] = confirm.call_args.args[1].excluded
+                self.assertIn("009В6» содержит кириллицу", omitted.reason)
+            self.assertEqual(self.serials(destination, main), ["008b6"])
+
     def test_mixed_export_uses_complete_protocols_ignores_filter_marks_and_other_tabs(self):
         def invalid_measurement(book):
             book["Таблицы"]["G37"] = None

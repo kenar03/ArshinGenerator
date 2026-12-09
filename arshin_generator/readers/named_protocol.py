@@ -7,6 +7,7 @@ from openpyxl.utils.cell import get_column_letter, range_boundaries
 
 from ..dates import expiry_before_anniversary
 from ..domain import Datum
+from ..normalization import validate_serial
 from .serial_input import serial_input
 
 
@@ -85,10 +86,19 @@ def matches_version(book, version, required_sheets):
         return False
 
 
-def checked_serials(raw, code, declared, count, valid, cached, limit):
+def checked_serials(raw, code, declared, count, valid, cached, limit, *, require_ascii=False):
+    if require_ascii:
+        # Указываем ошибочный номер даже тогда, когда Excel не подтвердил список.
+        for value in cached:
+            if isinstance(value, str) and value:
+                validate_serial(value)
+        parsed = serial_input(raw, code, limit)
+        for value in parsed:
+            validate_serial(value)
     if not (valid is True or type(valid) in (int, float) and valid == 1):
         raise ValueError("Шаблон не подтвердил список заводских номеров. Сохраните книгу в Excel.")
-    parsed = serial_input(raw, code, limit)
+    if not require_ascii:
+        parsed = serial_input(raw, code, limit)
     if declared != len(parsed) or integer(count, limit) != len(parsed):
         raise ValueError("Введённое, разобранное и сохранённое количество приборов различаются.")
     if cached[:len(parsed)] != parsed or any(value not in (None, "") for value in cached[len(parsed):]):
@@ -118,7 +128,6 @@ class NamedProtocol:
         self.book = book
         self.protocol = protocol
         self.cells = {}
-        self.protocol.preserve_serials = True
 
     def field(self, name):
         if name not in self.cells:
@@ -207,7 +216,7 @@ class NamedProtocol:
             cached = [row[0] for row in self.book[sheet].iter_rows(
                 min_row=top, max_row=bottom, min_col=left, max_col=right, values_only=True
             )]
-            return checked_serials(raw, code, self.protocol.declared, count, valid, cached, limit)
+            return checked_serials(raw, code, self.protocol.declared, count, valid, cached, limit, require_ascii=True)
         except ValueError as exc:
             logging.info("Протокол [%s]: %s Источники: %s, %s, Protocol_Serials.",
                          self.protocol.digest[:12], exc, source, code_source)

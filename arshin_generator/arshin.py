@@ -12,7 +12,7 @@ from uuid import uuid4
 from lxml import etree
 
 from .domain import Result, duplicate_serials
-from .normalization import CANONICAL_NAME, serial
+from .normalization import CANONICAL_NAME, validate_serial
 from .validation import RULES
 
 NS = "urn://fgis-arshin.gost.ru/module-verifications/import/2020-06-19"
@@ -191,8 +191,7 @@ def format_packets(results: list[Result], schema: Schema, limit: int = TARGET_BY
         identifier = f"{result.protocol.number} / {result.instrument.serial}"
         if not CANONICAL_NAME.fullmatch(str(result.value("metrologist") or "")):
             raise ValueError(f"{identifier}: поверитель должен быть записан в формате «Фамилия И.О.».")
-        if not result.protocol.preserve_serials and serial(result.instrument.serial) != result.instrument.serial:
-            raise ValueError(f"{identifier}: проверьте латинский алфавит заводского номера.")
+        validate_serial(result.instrument.serial, raw=result.instrument.raw)
         try:
             record = result_element(result)
             xml = fragment(record)
@@ -222,6 +221,8 @@ def verify_disk_content(payload, items, schema):
         raise ValueError("XML не прошёл проверку:\n" + "\n".join(messages[:12]))
     if [signature(child) for child in root] != [item[1] for item in items]:
         raise ValueError("Содержимое XML не совпадает с предварительным просмотром.")
+    for node in root.iterfind(f"{{{NS}}}result/{{{NS}}}miInfo/{{{NS}}}singleMI/{{{NS}}}manufactureNum"):
+        validate_serial(node.text or "")
 
 
 def _unused_stem(stem: str, taken: set[str]):

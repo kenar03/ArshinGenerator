@@ -5,7 +5,7 @@ import re
 from .confirmations import get_confirmation, manufacture_year
 from .domain import Datum, Protocol, RegistryEntry, Result, duplicate_serials
 from .laboratory import LABORATORY_DEFAULTS, apply_defaults
-from .normalization import metrologist
+from .normalization import metrologist, validate_serial
 from .public_registry import TYPE_NUMBER
 from .registry import equipment_diagnostic, has_registry_identity, iso_date, lookup_key, resolve_many
 
@@ -149,9 +149,8 @@ def _prepare(protocol, laboratory, confirmations):
         apply_defaults(fields, legacy, source="Реквизиты лаборатории, сохранённые для протокола")
     apply_defaults(fields, {key: value for key, value in LABORATORY_DEFAULTS.items()
                             if key not in laboratory and key not in legacy}, source="Значение по умолчанию")
-    issues = [*protocol.issues]
-    if protocol.serial_issue:
-        issues.append(protocol.serial_issue)
+    issues = [protocol.serial_issue] if protocol.serial_issue else []
+    issues.extend(protocol.issues)
     year = manufacture_year(protocol, confirmations)
     fields["manufacture_year"] = year
     if not valid_manufacture_year(year.value, iso_date(fields.get("verification_date", Datum(None, "")).value)):
@@ -287,6 +286,11 @@ def check(protocols: list[Protocol], confirmations: dict, registry: list[Registr
                 result.incomplete_measurements = True
             if not instrument.serial:
                 result.issues.append("Не найден заводской номер. Проверьте список номеров в Excel.")
+            elif not protocol.serial_issue:
+                try:
+                    validate_serial(instrument.serial, raw=instrument.raw)
+                except ValueError as exc:
+                    result.issues.append(str(exc))
             _check_fields(result, failing)
             batch.append(result)
 

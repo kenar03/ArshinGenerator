@@ -46,7 +46,7 @@ class SearchTests(unittest.TestCase):
         with registry_http() as server:
             main = self.window(server.opener)
             batch = fixture(self.root / "Журнал-X55.xlsx", "Партия-АЛЬФА", "", count=3, sticker="")
-            different = fixture(self.root / "other.xlsx", "БЕТА", "009С6", sticker="")
+            different = fixture(self.root / "other.xlsx", "БЕТА", "009c6", sticker="")
             self.open_files(main, batch.path, different.path)
             before = server.calls.copy()
             with patch.object(Path, "open", side_effect=AssertionError("source file accessed")), \
@@ -55,7 +55,7 @@ class SearchTests(unittest.TestCase):
                     patch.object(main.tabs, "save") as save:
                 for query, expected in (
                     ("  партия-альФа  ", [batch.path]), ("АЛЬФ", [batch.path]), ("журнал-x55", [batch.path]),
-                    ("002b6", [batch.path]), ("0002b6", []), ("009с6", [different.path]), ("009c6", [different.path]), ("009k6", []),
+                    ("002b6", [batch.path]), ("0002b6", []), ("009с6", []), ("009C6", [different.path]), ("009k6", []),
                     ("56560-14", [batch.path, different.path]), ("тсп/тсм", [batch.path, different.path]),
                     ("тсп-0193", [batch.path, different.path]), ("   ", [batch.path, different.path]),
                 ):

@@ -7,10 +7,17 @@ VISUAL = str.maketrans(UPPER_CYR + UPPER_CYR.lower(), UPPER_LAT + UPPER_LAT.lowe
 DASHES = str.maketrans("–—−‑", "----")
 
 
+def validate_serial(value: str, *, raw: str = "") -> None:
+    for number in (raw, value) if raw and raw != value else (value,):
+        if re.search(r"[А-Яа-яЁё]", number):
+            raise ValueError(f"Заводской номер «{number}» содержит кириллицу. Используйте латинские буквы.")
+        if len(number) > 128 or not re.fullmatch(r"[A-Za-z0-9]+(?:[ ./–—−‑-][A-Za-z0-9]+)*", number):
+            raise ValueError(f"Проверьте заводской номер «{number}»: допустимы латинские буквы, цифры и разделители.")
+
+
 def serial(value: str) -> str:
-    normalized = value.strip().translate(DASHES).translate(VISUAL)
-    if not re.fullmatch(r"[A-Za-z0-9]+(?:[ ./-][A-Za-z0-9]+)*", normalized or "") or len(normalized) > 128:
-        raise ValueError(f"Уточните заводской номер «{value}»: проверьте цифры, латинские буквы и разделители.")
+    normalized = value.strip().translate(DASHES)
+    validate_serial(normalized)
     return normalized
 
 
@@ -52,9 +59,10 @@ def serial_list(raw: str, limit: int = 1000, *, explicit: bool = False) -> list[
         token = token.removeprefix("№")
         # A multi-hyphen number is a single identifier. A single dash is ambiguous
         # unless both ends satisfy the supported range rule or the list is explicit.
-        if not explicit and token.count("-") == 1:
-            parts = tuple(serial(part) for part in token.split("-"))
-            values.extend(_range(token, parts, limit))
+        if not explicit and token.count("-") == 1 and not re.fullmatch(r"[0-9]+[A-Za-z][A-Za-z0-9]*-[12]", token):
+            validate_serial(token)
+            left, right = token.split("-")
+            values.extend(_range(token, (left, right), limit))
         else:
             values.append(serial(token))
         if len(values) > limit:

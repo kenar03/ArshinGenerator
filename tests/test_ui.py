@@ -599,9 +599,9 @@ class InterfaceTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             path = Path(directory)
             protocol = fixture(path / "large.xlsx", "ТЕСТ-ПАРТИЯ", "unused", count=500, sticker="")
-            irregular = (("003412", "003412"), ("005412", "005412"), ("1548-3-1", "1548-3-1"), ("900В6", "900B6"))
-            for index, (original, normalized) in enumerate(irregular):
-                protocol.instruments[index] = replace(protocol.instruments[index], raw=original, serial=normalized)
+            irregular = ("003412", "005412", "1548-3-1", "900b6")
+            for index, number in enumerate(irregular):
+                protocol.instruments[index] = replace(protocol.instruments[index], raw=number, serial=number)
             main = self.window(path)
             seed_lab(main.storage)
             main.protocols = [protocol]
@@ -619,7 +619,7 @@ class InterfaceTests(unittest.TestCase):
             self.assertEqual(len(dialog.findChildren(QLabel)), len(labels))
             numbers = [row[1][0] for row in dialog.instrument_model.rows]
             self.assertEqual(len(numbers), 500)
-            self.assertEqual(numbers[3], "900B6")
+            self.assertEqual(numbers[3], "900b6")
             self.assertEqual(numbers[-1], "500B6")
             self.assertGreater(dialog.scroll.verticalScrollBar().maximum(), 0)
             self.assertEqual(dialog.scroll.horizontalScrollBar().maximum(), 0)

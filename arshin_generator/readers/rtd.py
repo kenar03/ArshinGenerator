@@ -6,7 +6,7 @@ import re
 
 from ..dates import expiry_before_anniversary
 from ..domain import Datum, ElementReading, Equipment, Instrument, Protocol
-from ..normalization import DASHES, family_prefix, serial, serial_list
+from ..normalization import DASHES, VISUAL, family_prefix, serial, serial_list, validate_serial
 from ..public_registry import TYPE_NUMBER
 from .equipment import catalog_fields, equipment_item, marked_equipment
 from .named_protocol import FORMAT_NAME, check_conclusions, condition, matrix as _matrix, sign
@@ -26,19 +26,15 @@ MEASUREMENT_COLUMNS = (2, 3, 6, 7, 8, 9)
 MODELS_BY_TYPE = {
     "56560-14": {
         "ТСП": {
-            "0193", "0193М", "0193M",
-            "0196", "0196Б",
-            "1193", "1193М", "1193M",
-            "1195", "1293", "1393",
-            "0395", "0397",
+            "0193", "0193М", "0196", "0196Б", "0196М", "0196БМ", "0395", "0397",
+            "1193", "1193М", "1195", "1195М", "1293", "1393",
         },
         "ТСМ": {
-            "0193", "0193М", "0193M",
-            "0196", "0196Б",
-            "1193", "1193М", "1193M",
-            "1293", "1393", "0395",
+            "0193", "0193М", "0196", "0196Б", "0196М", "0196БМ", "0395", "1193", "1193М", "1293", "1393",
         },
     },
+    "49258-12": {family: {f"{index:02d}" for index in range(1, 8)} for family in ("ТСП", "ТСМ")},
+    "32458-11": {"ТСП": {"0595"}, "ТСМ": {"0595"}},
 }
 
 EXPLOSION_PROTECTION = {"ex", "ех"}
@@ -62,7 +58,9 @@ def _modification(type_number: str, model: str, execution: str, ex: str) -> tupl
     if models is None:
         return "", (f"Для типа «{type_number}» и модели «{model}» нет подтверждённого правила модификации. "
                     "Сверьте Таблицы!L27 и A27 с паспортом СИ.")
-    family, _, code = family_prefix(model.translate(DASHES)).partition("-")
+    family, _, code = family_prefix(model.translate(DASHES)).upper().partition("-")
+    family = {"TCП": "ТСП", "TCM": "ТСМ"}.get(family.translate(VISUAL), family)
+    code = code.replace("M", "М")
     if code not in models.get(family, ()):
         return "", (f"Модель «{model}» не поддерживается для типа «{type_number}». "
                     "Сверьте Таблицы!A27 и L27 с паспортом СИ.")
@@ -326,6 +324,22 @@ def _instruments(protocol: Protocol, t: list, data: list, points: int, named_ser
     invalid_measurements = set()
     for r, row in enumerate(data[2:], 2):
         block, index, part, entry, suffix, padded, combined, _, status = row[:9]
+        raw = _text(combined)
+        split_number = _text(padded) + _text(suffix)
+        number = ""
+        try:
+            if raw and isinstance(combined, str):
+                if named:
+                    validate_serial(raw)
+                    number = raw
+                else:
+                    number = serial(raw)
+            if split_number and split_number != raw:
+                validate_serial(split_number)
+        except ValueError as exc:
+            if not protocol.serial_issue:
+                protocol.serial_issue = f"{exc} Проверьте заводские номера на листе «Данные»."
+            number = ""
         if named and protocol.elements:
             expected_index, expected_part = divmod(r - 2, protocol.elements)
             if expected_index < len(named_serials):
@@ -343,14 +357,9 @@ def _instruments(protocol: Protocol, t: list, data: list, points: int, named_ser
         if type(index) is not int or type(part) is not int:
             malformed.append(r)
             continue
-        raw = _text(combined)
-        try:
-            number = (raw if named else serial(raw)) if isinstance(combined, str) else ""
-        except ValueError:
-            number = ""
         first = 35 + (r - 2) * 2
         rows = t[first:first + points]
-        if not number or raw != _text(padded) + _text(suffix):
+        if not number or raw != split_number:
             malformed.append(r)
         values = tuple(tuple(line[c] for c in MEASUREMENT_COLUMNS) for line in rows)
         measured = len(values) == points and (points != 1 or values[0][0] == 0) and all(
@@ -424,7 +433,8 @@ def _instruments(protocol: Protocol, t: list, data: list, points: int, named_ser
         if batch != [item.serial for item in protocol.instruments]:
             raise ValueError("Список партии и номера в сохранённых строках измерений различаются.")
     except ValueError as exc:
-        protocol.serial_issue = f"{exc} Проверьте заводские номера на листе «Таблицы»."
+        if not protocol.serial_issue:
+            protocol.serial_issue = f"{exc} Проверьте заводские номера на листе «Таблицы»."
         if not protocol.instruments and _present(t[19][1]):
             try:
                 # The original batch text remains in the serial_list field. Each fallback row has only a parsed number.

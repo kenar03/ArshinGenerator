@@ -46,14 +46,14 @@ class NormalizationTests(unittest.TestCase):
         examples = {
             "№009W6–033W6": [f"{i:03d}W6" for i in range(9, 34)],
             "058-059M6": ["058M6", "059M6"],
-            "900В6-927В6": [f"{i}B6" for i in range(900, 928)],
+            "900b6-927b6": [f"{i}b6" for i in range(900, 928)],
             "005-014": [f"{i:03d}" for i in range(5, 15)],
-            "227-266А6 268-293А6": [f"{i}A6" for i in range(227, 294) if i != 267],
-            "243,246-247А6": ["243", "246A6", "247A6"],
+            "227-266A6 268-293A6": [f"{i}A6" for i in range(227, 294) if i != 267],
+            "243,246-247A6": ["243", "246A6", "247A6"],
             "419R6, 422R6": ["419R6", "422R6"],
             "1548-3-1": ["1548-3-1"],
             "0010538": ["0010538"],
-            "900В6": ["900B6"],
+            "009b6-1, 010B6-2": ["009b6-1", "010B6-2"],
             "045M6": ["045M6"],
             "62-77E6, 79-81E6": [f"{i}E6" for i in range(62, 82) if i != 78],
         }
@@ -62,11 +62,14 @@ class NormalizationTests(unittest.TestCase):
                 self.assertEqual(serial_list(value), expected)
 
     def test_ambiguity_and_duplicates(self):
-        for value in ("02511026-03311026", "900В6 + 900B6", "900В6, 900B6", "1Ж6", "001—07", "62-77E6, ..."):
+        for value in ("02511026-03311026", "900В6 + 900B6", "900B6, 900B6", "1Ж6", "001—07", "62-77E6, ..."):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 serial_list(value)
         self.assertEqual(serial_list("02511026-03311026", explicit=True), ["02511026-03311026"])
-        self.assertEqual(serial_list("6С 8164047\n345А6", explicit=True), ["6C 8164047", "345A6"])
+        self.assertEqual(serial_list("6c 8164047\n345A6", explicit=True), ["6c 8164047", "345A6"])
+        for value in ("900В6", "001А6-2", "227-266А6", "6С 8164047"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "кириллицу"):
+                serial_list(value, explicit=value.startswith("6С"))
 
     def test_profiles_preserve_unconfirmed_fragments(self):
         examples = {
@@ -453,7 +456,7 @@ class RtdTemplateTests(unittest.TestCase):
         self.assertEqual([legacy.reader, modern.reader], [rtd.VERSION, rtd.VERSION])
 
     def test_single_start_number_retains_zeroes_and_suffix(self):
-        for leading_zeroes, input_serial, expected in (("Да", "009В6", "009B6"), ("Нет", "9B6", "9B6")):
+        for leading_zeroes, input_serial in (("Да", "009b6"), ("Нет", "9B6")):
             with self.subTest(leading_zeroes=leading_zeroes):
                 def customize(book):
                     table = book["Таблицы"]
@@ -463,7 +466,7 @@ class RtdTemplateTests(unittest.TestCase):
 
                 protocol = fixture(self.root / "single.xlsx", "ТЕСТ", input_serial, customize=customize)
                 self.assertFalse(protocol.serial_issue)
-                self.assertEqual([item.serial for item in protocol.instruments], [expected])
+                self.assertEqual([item.serial for item in protocol.instruments], [input_serial])
 
     def test_single_start_still_requires_match_with_b19_and_measurement_cache(self):
         def customize(book):
@@ -902,7 +905,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_same_serial_can_be_exported_from_distinct_protocols_and_audited(self):
         p = fixture(self.root / "one.xlsx", "ТЕСТ-А", "034C6", dual=True, sticker="")
-        q = fixture(self.root / "two.xlsx", "ТЕСТ-Б", "034С6", execution="02", sticker="")
+        q = fixture(self.root / "two.xlsx", "ТЕСТ-Б", "034C6", execution="02", sticker="")
         self.storage.save_equipment(equipment())
         seed_lab(self.storage)
         results = self.checked(p, q)

@@ -3,6 +3,7 @@ from math import isclose
 import re
 
 from ..domain import Datum, ElementReading, Instrument
+from ..normalization import validate_serial
 from .equipment import marked_equipment
 from .named_protocol import NamedProtocol, check_conclusions, integer, matches_version, matrix, number, text
 
@@ -85,8 +86,15 @@ def _instrument(index, serial, tables, report, points, primary):
     outcome = ""
     complete = all(number(value) for row in values for value in row)
     stability = ()
-    if tables[first][0] != serial or report[conclusion][4] != serial:
+    saved_numbers = (tables[first][0], report[conclusion][4])
+    if saved_numbers != (serial, serial):
         problem = "Номер прибора отличается от списка партии. Проверьте заводские номера в Excel."
+        try:
+            for value in saved_numbers:
+                if isinstance(value, str) and value != serial and value:
+                    validate_serial(value)
+        except ValueError as exc:
+            problem = str(exc)
         problem_kind = "invalid"
     elif not complete:
         if any(value not in (None, "", "-", "–", "—") and not number(value) for row in values for value in row):

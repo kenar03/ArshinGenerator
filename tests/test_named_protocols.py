@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from openpyxl import Workbook
 from openpyxl.workbook.defined_name import DefinedName
@@ -18,7 +18,7 @@ from arshin_generator.readers.rtd_print import prepare_pdf, prepare_pdf_v2
 from arshin_generator.readers.serial_input import serial_input
 from arshin_generator.readers.tpp_print import prepare_pdf as prepare_tpp
 from arshin_generator.storage import Storage
-from arshin_generator.validation import check
+from arshin_generator.validation import check, empty_protocol_issues
 from tests.test_workflow import equipment, fixture, seed_lab
 
 
@@ -150,6 +150,175 @@ class NamedProtocolTests(unittest.TestCase):
     def checked(self, *protocols):
         return check(protocols, self.storage.confirmations(), self.storage.entries(),
                      laboratory=self.storage.laboratory())
+
+    def test_all_41_rtd_models_and_their_alternative_spellings(self):
+        models = {
+            "56560-14": {
+                "ТСП": "0193 0193М 0196 0196Б 0196М 0196БМ 0395 0397 1193 1193М 1195 1195М 1293 1393",
+                "ТСМ": "0193 0193М 0196 0196Б 0196М 0196БМ 0395 1193 1193М 1293 1393",
+            },
+            "49258-12": dict.fromkeys(("ТСП", "ТСМ"), "01 02 03 04 05 06 07"),
+            "32458-11": dict.fromkeys(("ТСП", "ТСМ"), "0595"),
+        }
+        self.assertEqual(sum(len(codes.split()) for families in models.values() for codes in families.values()), 41)
+        for number, families in models.items():
+            for family, codes in families.items():
+                prefixes = ("ТСП", "TSP", "TСП") if family == "ТСП" else ("ТСМ", "TCM", "TSM", "ТCМ")
+                for code in codes.split():
+                    for prefix in prefixes:
+                        name = f"{prefix}-{code if prefix == family else code.replace('М', 'M')}"
+                        with self.subTest(number=number, name=name):
+                            self.assertEqual(rtd._modification(number, name, "", ""), (name, ""))
+        for number, model in (("56560-14", "ТСП-04"), ("49258-12", "ТСМ-08"), ("32458-11", "ТСП-0193")):
+            with self.subTest(number=number, model=model):
+                value, issue = rtd._modification(number, model, "02", "Ex")
+                self.assertEqual(value, "")
+                for fragment in (number, model, "A27", "L27"):
+                    self.assertIn(fragment, issue)
+
+    def test_rtd_modifications_preserve_special_executions_and_alphabet(self):
+        examples = (
+            ("56560-14", "ТСП-0193", "01/8AL", "", "ТСП-0193-01/8AL"),
+            ("56560-14", "ТСП-0193", "03AL/DS", "Ex", "ТСП-0193-03AL/DS-Ex"),
+            ("56560-14", "ТСП-0193", "ПМУ", "", "ТСП-0193-ПМУ"),
+            ("56560-14", "ТСП-0196", "07BUZ", "", "ТСП-0196-07BUZ"),
+            ("56560-14", "ТСП-0196", "01БМ", "", "ТСП-0196-01БМ"),
+            ("56560-14", "ТСП-0196", "12-1", "", "ТСП-0196-12-1"),
+            ("56560-14", "ТСП-1193", "04М/М", "Ех", "ТСП-1193-04М/М-Ех"),
+            ("56560-14", "ТСМ-1193", "М/М", "", "ТСМ-1193-М/М"),
+            ("56560-14", "ТСП-1193", "ДЭП", "", "ТСП-1193-ДЭП"),
+            ("56560-14", "ТСП-1393", "03БГ/М/М", "Ех", "ТСП-1393-03БГ/М/М-Ех"),
+            ("49258-12", "ТСП-04", "02", "Ех", "ТСП-04-02-Ех"),
+            ("32458-11", "ТСП-0595", "01", "", "ТСП-0595-01"),
+            ("56560-14", "Tsp-0193m", " Нoв-12 / Xа-3 ", "eX", "Tsp-0193m-Нoв-12/Xа-3-eX"),
+            ("56560-14", "ТСП-0193", "17М/РЭД", "Ex", "ТСП-0193-17М-Ex"),
+            ("56560-14", "TSP-0193", "17M/РЭД", "", "TSP-0193-17M"),
+            ("56560-14", "ТСМ-0193", "17М/РЭД", "", "ТСМ-0193-17М/РЭД"),
+            ("56560-14", "ТСП-0193М", "17М/РЭД", "", "ТСП-0193М-17М/РЭД"),
+        )
+        for number, model, execution, ex, expected in examples:
+            with self.subTest(model=model, execution=execution, ex=ex):
+                self.assertEqual(rtd._modification(number, model, execution, ex), (expected, ""))
+        for number, model in (("56560-14", "ТСП-0196"), ("49258-12", "ТСП-04"), ("32458-11", "ТСМ-0595")):
+            for ex in ("", "Ex", "Ех"):
+                with self.subTest(number=number, ex=ex):
+                    self.assertEqual(rtd._modification(number, model, "", ex), ("-".join(filter(None, (model, ex))), ""))
+
+    def test_rtd_exports_excel_type_and_interval_for_all_three_registrations(self):
+        expected = (("56560-14", "ТСП-1195М", 7), ("49258-12", "ТСМ-07", 6), ("32458-11", "ТСП-0595", 9))
+        schema = Schema()
+        for old in (True, False):
+            for number, model, interval in expected:
+                with self.subTest(old=old, number=number):
+                    def customize(book):
+                        sheet = book["Таблицы"]
+                        sheet["K27"], sheet["L27"], sheet["D27"] = interval, number, 250
+                        sheet["B27"], sheet["C27"] = "ПМУ-4/aL", "Ех"
+
+                    path = self.root / "Протокол.xlsx"
+                    protocol = (fixture(path, path.stem, "0001b6", model=model, customize=customize) if old
+                                else named_fixture(path, model=model, raw="0001b6", serials=("0001b6",), customize=customize))
+                    self.assertEqual(protocol.reader, rtd.VERSION if old else rtd_v2.VERSION)
+                    self.assertEqual(protocol.fields["type_number"].source, "Таблицы!L27")
+                    self.assertEqual(protocol.fields["interval"].value, str(interval))
+                    self.assertEqual(protocol.fields["interval"].source, "Таблицы!K27")
+                    records = self.checked(protocol)
+                    [(payload, _)] = format_packets(records, schema)
+                    root, issues, _ = schema.inspect(payload)
+                    self.assertFalse(issues)
+                    for field, value in (("mitypeNumber", number), ("validDate", f"{2026 + interval}-01-14"),
+                                         ("manufactureNum", "0001b6"), ("modification", f"{model}-ПМУ-4/aL-Ех")):
+                        self.assertEqual(root.findtext(f".//{{{NS}}}{field}"), value)
+
+    def test_rtd_missing_or_invalid_interval_does_not_get_a_default(self):
+        for value in (None, "#REF!"):
+            for old in (True, False):
+                with self.subTest(value=value, old=old):
+                    def customize(book):
+                        book["Таблицы"]["K27"].value = value
+                        book["Таблицы"]["L27"] = "49258-12"
+
+                    path = self.root / "Интервал.xlsx"
+                    protocol = (fixture(path, path.stem, "0001b6", model="ТСП-04", customize=customize) if old
+                                else named_fixture(path, model="ТСП-04", customize=customize))
+                    self.assertNotIn("valid_date", protocol.fields)
+                    [record] = self.checked(protocol)
+                    self.assertIn("интервал", " ".join(record.blockers))
+
+    def test_protocol_readers_reject_cyrillic_in_input_and_saved_numbers(self):
+        invalid = "0001В6-2"
+        path = self.root / "Кириллица.xlsx"
+        legacy = fixture(path, path.stem, invalid)
+        self.assertIn(invalid, legacy.serial_issue)
+        self.assertIn("кириллицу", legacy.serial_issue)
+        self.assertNotEqual(legacy.instruments[0].serial, "0001B6-2")
+        self.assertTrue(self.checked(legacy)[0].blockers)
+
+        def legacy_range(book):
+            book["Таблицы"]["D2"], book["Таблицы"]["G2"], book["Таблицы"]["I2"] = 1, "В6-2", "Да"
+
+        legacy = fixture(path, path.stem, "001B6-2", customize=legacy_range)
+        self.assertIn("001В6-2", legacy.serial_issue)
+        for model in ("ТСП-0193", "ТПП-0392", "ТПР-0192"):
+            for raw, code, serials in ((invalid, "", ("0001B6-2",)), ("0001-2", "В6", ("0001B6-2",)),
+                                       ("0001B6-2", "", (invalid,))):
+                with self.subTest(model=model, raw=raw, code=code, serials=serials):
+                    protocol = named_fixture(path, model=model, raw=raw, code=code, serials=serials)
+                    self.assertFalse(protocol.error)
+                    self.assertIn(invalid, protocol.serial_issue)
+                    self.assertIn("кириллицу", protocol.serial_issue)
+                    self.assertIn(protocol.serial_issue, empty_protocol_issues(protocol, self.storage.laboratory(), {}))
+                    with self.assertRaises(ValueError):
+                        format_packets(self.checked(protocol), Schema())
+
+    def test_cyrillic_in_saved_measurement_number_is_reported(self):
+        for model, sheet, cell in (("ТСП-0193", "Данные", "G2"), ("ТПП-0392", "Таблицы", "A20"),
+                                   ("ТПР-0192", "Отчёт", "E2364")):
+            with self.subTest(model=model):
+                def customize(book):
+                    book[sheet][cell] = "0001В6"
+
+                protocol = named_fixture(self.root / "Измерения.xlsx", model=model, customize=customize)
+                issues = [protocol.serial_issue, *(issue for record in self.checked(protocol) for issue in record.blockers)]
+                self.assertIn("0001В6» содержит кириллицу", " ".join(issues))
+
+    def test_serial_alphabet_cannot_be_bypassed_at_xml_boundary(self):
+        schema = Schema()
+        path = self.root / "Испытание.xlsx"
+        for model in (None, "ТСП-0193", "ТПП-0392", "ТПР-0192"):
+            for field, invalid in (("serial", "0001В6"), ("raw", "0001В6"), ("serial", "0001B6_2")):
+                with self.subTest(model=model, field=field, invalid=invalid):
+                    protocol = (fixture(path, path.stem, "0001B6") if not model
+                                else named_fixture(path, model=model, execution="02" if model == "ТПР-0192" else ""))
+                    [record] = self.checked(protocol)
+                    self.assertFalse(record.blockers)
+                    setattr(record.instrument, field, invalid)
+                    with self.assertRaisesRegex(ValueError, "заводской номер|Заводской номер"):
+                        format_packets([record], schema)
+
+        protocol = named_fixture(path)
+        [record] = self.checked(protocol)
+        record.instrument.serial = "0001В6"
+        with patch("arshin_generator.arshin.validate_serial"):
+            packets = format_packets([record], schema)
+        output = self.root / "Неверный.xml"
+        with self.assertRaisesRegex(ValueError, "0001В6» содержит кириллицу"):
+            export(packets, schema, [output], self.storage, "Тест")
+        self.assertFalse(output.exists())
+
+    def test_named_readers_export_ranges_and_suffixes_with_original_case(self):
+        serials = ("0001aB6-1", "0002aB6-1", "0004aB6-2")
+        for model in ("ТСП-0193", "ТПП-0392", "ТПР-0192"):
+            with self.subTest(model=model):
+                protocol = named_fixture(self.root / "Партия.xlsx", model=model,
+                                         raw="0001-1 — 0002-1; 0004-2", code="aB6", serials=serials,
+                                         execution="02" if model == "ТПР-0192" else "")
+                schema = Schema()
+                [(payload, _)] = format_packets(self.checked(protocol), schema)
+                root, issues, _ = schema.inspect(payload)
+                self.assertFalse(issues)
+                self.assertEqual(tuple(root.xpath(".//g:singleMI/g:manufactureNum/text()", namespaces={"g": NS})),
+                                 serials)
 
     def test_rtd_distinguishes_measurement_and_conclusion_problems(self):
         cases = (
@@ -380,8 +549,8 @@ class NamedProtocolTests(unittest.TestCase):
         self.storage.save_confirmation(YEAR_SCOPE, protocol_key(old), {"manufacture_year": "2025"}, "Тест", "Тест")
         rtd = named_fixture(self.root / "ТСП.xlsx", model="ТСП-0193", dual=True, raw="0001–0500", code="B6",
                             serials=tuple(f"{i:04d}B6" for i in range(1, 501)))
-        tpp = named_fixture(self.root / "ТПП.xlsx", raw="0001Ж7-1, 0002–0100Ж7",
-                            serials=("0001Ж7-1", *(f"{i:04d}Ж7" for i in range(2, 101))))
+        tpp = named_fixture(self.root / "ТПП.xlsx", raw="0001j7-1, 0002–0100j7",
+                            serials=("0001j7-1", *(f"{i:04d}j7" for i in range(2, 101))))
         for protocol in (old, rtd, tpp):
             for key in ("additional", "structure", "brief"):
                 protocol.fields[key] = Datum("П" * 1000, "Испытание размера")
