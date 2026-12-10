@@ -164,7 +164,6 @@ class NamedProtocol:
         if present(journal_number) and _journal_number_key(journal_number) != _journal_number_key(protocol.number):
             logging.info("Протокол [%s]: Protocol_Number=%r, печатный номер=%r.",
                          protocol.digest[:12], journal_number, protocol.number)
-            protocol.issues.append("Номер протокола отличается от номера в журнале. Сверьте номер в журнале и имя книги.")
         if not protocol.number or "!!!!!" in protocol.number:
             protocol.issues.append("Нет номера готового протокола. Проверьте " + self.field("DisplayNumber")[1] + ".")
         raw, address = self.field("Count")
